@@ -184,3 +184,21 @@ def test_interrupt_evidence():
     assert control.interrupt_evidence([own, {"type": "result", "subtype": "success"}]) is False
     assert control.interrupt_evidence([own, marker]) is True
     assert control.interrupt_evidence([{"type": "result", "subtype": "error_interrupted"}]) is True
+
+
+def test_real_permission_request_shows_the_command_first():
+    event = {
+        "type": "control_request",
+        "request_id": "e8a4",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "description": "",
+            "input": {
+                "command": "touch /tmp/cc-tap-ask && ls -l /tmp/cc-tap-ask",
+                "description": "Create the empty marker file requested by the orchestrator",
+            },
+        },
+    }
+    text = control.describe_pending(event)["text"]
+    assert text.startswith("Bash: touch /tmp/cc-tap-ask && ls -l /tmp/cc-tap-ask — Create the empty marker")

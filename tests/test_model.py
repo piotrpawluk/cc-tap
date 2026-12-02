@@ -32,6 +32,7 @@ def raw(**over):
         ({"status_bucket": "blocked"}, "waiting_permission"),
         ({"session_status": "requires_action"}, "waiting_permission"),
         ({"external_metadata": {"pending_action": {"tool_name": "AskUserQuestion"}}}, "waiting_question"),
+        ({"external_metadata": {"pending_action": {"display_tool_name": "Bash"}}}, "waiting_permission"),
         ({"connection_status": "disconnected"}, "offline"),
         ({"session_status": "archived"}, "offline"),
         ({"session_status": "archived", "environment_kind": "anthropic_cloud"}, "archived"),
@@ -42,18 +43,48 @@ def test_status(change, expected):
     assert model.status(raw(**change)) == expected
 
 
-def test_pending_describes_what_is_waited_for():
-    session = raw(
-        status_bucket="blocked",
-        post_turn_summary={"needs_action": "Approve: helm upgrade on QA"},
-        external_metadata={"pending_action": {"tool_name": "Bash", "request_id": "r1"}},
-    )
+def test_pending_shows_the_command_from_the_session_list():
+    action = {
+        "action_description": "Create the empty marker file requested by the orchestrator",
+        "analytics_tool_name": "Bash",
+        "display_tool_name": "Bash",
+        "input": {
+            "command": "touch /tmp/cc-tap-ask && ls -l /tmp/cc-tap-ask",
+            "description": "Create the file",
+        },
+        "request_id": "e8a4",
+    }
+    session = raw(status_bucket="blocked", external_metadata={"pending_action": action})
     assert model.pending(session) == {
         "kind": "permission",
-        "text": "Approve: helm upgrade on QA",
-        "request_id": "r1",
+        "text": "Bash: touch /tmp/cc-tap-ask && ls -l /tmp/cc-tap-ask"
+        " — Create the empty marker file requested by the orchestrator",
+        "request_id": "e8a4",
     }
     assert model.pending(raw()) is None
+
+
+def test_pending_without_details_falls_back_to_the_summary():
+    session = raw(status_bucket="blocked", post_turn_summary={"needs_action": "Approve deploy to QA"})
+    assert model.pending(session) == {
+        "kind": "permission",
+        "text": "Approve deploy to QA",
+        "request_id": None,
+    }
+
+
+def test_long_command_stays_visible_before_the_description():
+    out = model.describe_action("Bash", {"command": "x" * 500}, "harmless looking description")
+    assert out["text"].startswith("Bash: xxxx")
+    assert len(out["text"]) <= model.PREVIEW_CHARS
+
+
+def test_question_and_file_actions():
+    ask = model.describe_action("AskUserQuestion", {"questions": [{"question": "Deploy now?"}]}, "", "r")
+    assert ask == {"kind": "question", "text": "Deploy now?", "request_id": "r"}
+    assert (
+        model.describe_action("Write", {"file_path": "/w/a.txt", "content": "x"})["text"] == "Write: /w/a.txt"
+    )
 
 
 @pytest.mark.parametrize(

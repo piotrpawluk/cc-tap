@@ -101,28 +101,12 @@ def unanswered_requests(events: list[dict]) -> list[dict]:
 
 def describe_pending(event: dict) -> dict:
     request = event.get("request") or {}
-    tool = request.get("tool_name") or "?"
-    tool_input = request.get("input") or {}
-    if tool == "AskUserQuestion":
-        questions = tool_input.get("questions") or [{}]
-        first = questions[0] if isinstance(questions[0], dict) else {}
-        return {
-            "kind": "question",
-            "text": str(first.get("question") or "")[: model.PREVIEW_CHARS],
-            "request_id": _request_id(event),
-        }
-    detail = (
-        request.get("description")
-        or tool_input.get("description")
-        or tool_input.get("command")
-        or tool_input.get("file_path")
-        or json.dumps(tool_input, default=str)
+    return model.describe_action(
+        request.get("tool_name") or request.get("display_name") or "",
+        request.get("input"),
+        request.get("description") or "",
+        _request_id(event),
     )
-    return {
-        "kind": "permission",
-        "text": f"{tool}: {detail}"[: model.PREVIEW_CHARS],
-        "request_id": _request_id(event),
-    }
 
 
 def _assistant_text(event: dict) -> str:

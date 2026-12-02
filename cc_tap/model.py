@@ -88,18 +88,56 @@ def _summary(raw: dict) -> dict:
     return summary if isinstance(summary, dict) else {}
 
 
+def describe_action(
+    tool: str, tool_input: dict | None, description: str = "", request_id: str | None = None
+) -> dict:
+    """The `pending` object for a tool waiting for the user's decision.
+
+    The text leads with what will actually run (the command or the file), because the
+    model's own description of an action can leave things out; the description follows.
+    """
+    tool_input = tool_input if isinstance(tool_input, dict) else {}
+    if tool == "AskUserQuestion":
+        questions = tool_input.get("questions") or [{}]
+        first = questions[0] if isinstance(questions[0], dict) else {}
+        return {
+            "kind": "question",
+            "text": str(first.get("question") or "")[:PREVIEW_CHARS],
+            "request_id": request_id,
+        }
+    subject = tool_input.get("command") or tool_input.get("file_path") or tool_input.get("url")
+    if not subject:
+        rest = {k: v for k, v in tool_input.items() if k != "description"}
+        subject = json.dumps(rest, default=str, ensure_ascii=False) if rest else ""
+    note = description or tool_input.get("description") or ""
+    text = f"{tool or '?'}: {subject}" if subject else f"{tool or '?'}"
+    if note and note != subject:
+        text = (
+            f"{text[: PREVIEW_CHARS - 60]} — {note}" if len(text) > PREVIEW_CHARS - 60 else f"{text} — {note}"
+        )
+    return {"kind": "permission", "text": text[:PREVIEW_CHARS], "request_id": request_id}
+
+
 def pending(raw: dict) -> dict | None:
-    """What the session waits for, or None. The API fields used here are not documented."""
+    """What the session waits for, or None, from the session list's pending_action."""
     ext = raw.get("external_metadata") or {}
     action = ext.get("pending_action")
     blocked = raw.get("status_bucket") == "blocked" or raw.get("session_status") == "requires_action"
     if not (action or blocked):
         return None
-    described = json.dumps(action, default=str) if isinstance(action, dict | list) else str(action or "")
-    kind = "question" if "AskUserQuestion" in described or "question" in described.lower() else "permission"
-    text = _summary(raw).get("needs_action") or described
-    request_id = action.get("request_id") if isinstance(action, dict) else None
-    return {"kind": kind, "text": text[:PREVIEW_CHARS], "request_id": request_id}
+    if isinstance(action, dict):
+        tool = (
+            action.get("tool_name")
+            or action.get("display_tool_name")
+            or action.get("analytics_tool_name")
+            or action.get("display_name")
+            or ""
+        )
+        description = action.get("action_description") or action.get("description") or ""
+        return describe_action(tool, action.get("input"), description, action.get("request_id"))
+    text = _summary(raw).get("needs_action") or str(action or "")
+    kind = "question" if "question" in text.lower() else "permission"
+    return {"kind": kind, "text": text[:PREVIEW_CHARS], "request_id": None}
 
 
 def status(raw: dict) -> str:
