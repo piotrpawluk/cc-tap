@@ -124,5 +124,21 @@ def test_get_session_events_filters_by_subtype_and_reports_history(fake):
 def test_probe_events_passes_params_and_hides_content(fake):
     out = json.loads(text(call("probe_events", {"sid": SID, "params": "limit=5&after_id=abc"})))
     assert fake.params == {"limit": "5", "after_id": "abc"}
-    assert out["envelope"] == {"has_more": True, "last_id": "1"}
-    assert out["first"] == {"uuid": "1", "type": "user", "subtype": None, "created_at": "t1"}
+    assert out[0]["envelope"] == {"has_more": True, "last_id": "1"}
+    assert out[0]["first"] == {"uuid": "1", "type": "user", "subtype": None, "created_at": "t1"}
+
+
+def test_probe_events_runs_several_variants(fake):
+    out = json.loads(text(call("probe_events", {"sid": SID, "params": "limit=3; limit=3&order=desc"})))
+    assert [v["sent_params"] for v in out] == [{"limit": "3"}, {"limit": "3", "order": "desc"}]
+
+
+def test_read_session_warns_when_history_is_incomplete(fake, monkeypatch):
+    events = [
+        {"uuid": "9", "type": "assistant", "created_at": "2026-10-23T13:49:08Z", "message": {"content": "hi"}}
+    ]
+    info = {"pages": 50, "complete": False, "stopped": "max_pages", "count": 1}
+    monkeypatch.setattr(fake, "get_events_with_info", lambda sid: (events, info))
+    out = text(call("read_session", {"sid": SID}))
+    assert "INCOMPLETE" in out
+    assert "[ASSISTANT 2026-10-23T13:49:08Z] hi" in out

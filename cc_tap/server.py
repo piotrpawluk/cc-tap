@@ -174,20 +174,31 @@ def read_session(sid: str = "", session_id: str = "", last_n: int = 20) -> str:
         last_n: Number of recent events to return (default 20).
     """
     session_id = _resolve_sid(sid, session_id)
-    events = _with_retry(lambda c: c.get_events(session_id))
+    events, info = _with_retry(lambda c: c.get_events_with_info(session_id))
 
     conv = [e for e in events if e["type"] in ("user", "assistant", "result")]
     recent = conv[-last_n:]
 
-    lines = [f"Session has {len(events)} total events, showing last {len(recent)} conversation events:\n"]
+    if info["complete"]:
+        header = f"Session has {len(events)} total events, showing last {len(recent)} conversation events:\n"
+    else:
+        newest = events[-1].get("created_at", "?") if events else "?"
+        header = (
+            f"WARNING: history is INCOMPLETE (reading stopped: {info['stopped']} after "
+            f"{info['pages']} pages, {len(events)} events). Newest event read is from {newest}; "
+            "later events exist but are not shown.\n"
+            f"Showing last {len(recent)} conversation events of the part that was read:\n"
+        )
+    lines = [header]
     for ev in recent:
+        ts = ev.get("created_at", "")
         if ev["type"] == "user":
             text = extract_text(ev.get("message", {}).get("content", ""))
-            lines.append(f"[USER] {text}")
+            lines.append(f"[USER {ts}] {text}")
         elif ev["type"] == "assistant":
             text = extract_text(ev.get("message", {}).get("content", []))
             if text:
-                lines.append(f"[ASSISTANT] {text}")
+                lines.append(f"[ASSISTANT {ts}] {text}")
         elif ev["type"] == "result":
             cost = ev.get("total_cost_usd", 0)
             tokens_in = ev.get("usage", {}).get("input_tokens", 0)
@@ -227,31 +238,40 @@ def get_session_events(
 def probe_events(sid: str, params: str = "") -> str:
     """Diagnostic: fetch one page of a session's events with arbitrary query parameters.
 
-    Returns the page envelope and the position of its first and last event, without
-    event contents. Used to find out how the events endpoint paginates.
+    Returns, per variant, the page envelope and the position of its first and last
+    event, without event contents. Used to find out how the events endpoint paginates.
 
     Args:
         sid: The session ID (with or without 'session_' prefix).
-        params: Query parameters as 'key=value&key=value' (e.g. 'limit=5&after_id=...').
+        params: Query parameters as 'key=value&key=value'. Several variants can be
+            tried in one call, separated by ';' (e.g. 'limit=3; limit=3&order=desc').
     """
-    query = dict(pair.split("=", 1) for pair in params.split("&") if "=" in pair)
-    page = _with_retry(lambda c: c.get_events_page(sid, query))
-    data = page.get("data", [])
 
     def position(event: dict) -> dict:
         return {k: event.get(k) for k in ("uuid", "type", "subtype", "created_at")}
 
-    return json.dumps(
-        {
+    def probe(variant: str) -> dict:
+        query = dict(pair.split("=", 1) for pair in variant.split("&") if "=" in pair)
+        try:
+            page = _with_retry(lambda c: c.get_events_page(sid, query))
+        except req_lib.HTTPError as e:
+            resp = e.response
+            return {
+                "sent_params": query,
+                "http_error": resp.status_code if resp is not None else None,
+                "body": resp.text[:400] if resp is not None else str(e),
+            }
+        data = page.get("data", [])
+        return {
             "sent_params": query,
             "envelope": {k: v for k, v in page.items() if k != "data"},
             "count": len(data),
             "first": position(data[0]) if data else None,
             "last": position(data[-1]) if data else None,
-        },
-        indent=2,
-        default=str,
-    )
+        }
+
+    variants = [v.strip() for v in params.split(";")] if params.strip() else [""]
+    return json.dumps([probe(v) for v in variants if v or len(variants) == 1], indent=2, default=str)
 
 
 @mcp.tool()
