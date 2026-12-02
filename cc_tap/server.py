@@ -95,6 +95,8 @@ def _render(event: dict) -> str | None:
     kind = event.get("type")
     if kind == "user":
         text = extract_text(event.get("message", {}).get("content", ""))
+        if text.strip().startswith("[Request interrupted"):
+            return f"[INTERRUPTED {ts}] the turn was interrupted (by the user or by interrupt_session)"
         return f"[USER {ts}] {redact_text(text)}" if text.strip() else None
     if kind == "assistant":
         text = extract_text(event.get("message", {}).get("content", []))
@@ -255,8 +257,13 @@ def _errors(fn, audit_as: str = ""):
     def refused(args, code: str, message: str, hint: str = "") -> str:
         if audit_as:
             subject = str(args[0]) if args else ""
-            is_sid = audit_as != "start_session"
-            model.audit(audit_as, subject if is_sid else "", "" if is_sid else subject, f"refused: {code}")
+            content = (
+                control.digest(str(args[1])) if len(args) > 1 and audit_as != "interrupt_session" else ""
+            )
+            if audit_as == "start_session":
+                model.audit(audit_as, "", f"{subject} prompt {content}".strip(), f"refused: {code}")
+            else:
+                model.audit(audit_as, subject, content, f"refused: {code}")
         return _error(code, message, hint)
 
     @functools.wraps(fn)
@@ -631,12 +638,16 @@ def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool) 
         )
     if status == "archived":
         raise ValueError("the session is archived")
+    tail, info = None, None
     if status == "running" and not queue:
-        raise ToolError("busy", "The session is in the middle of a turn.", "Wait, or pass queue: true.")
+        tail, info = _tail(full_id, n=1)
+        if not (info["complete"] and control.turn_has_ended(tail)):
+            raise ToolError("busy", "The session is in the middle of a turn.", "Wait, or pass queue: true.")
 
     cursor = ""
     if wait:
-        tail, info = _tail(full_id, n=1)
+        if tail is None:
+            tail, info = _tail(full_id, n=1)
         if not info["complete"]:
             raise ToolError(
                 "timeout", f"Not sent: {_incomplete_note(info)}", "Call again with the same arguments."
@@ -734,8 +745,8 @@ def _start_session(
     config = control.load_config()
     if not prompt.strip():
         raise ValueError("prompt is empty")
-    if permission_mode not in control.PERMISSION_MODES:
-        raise ValueError(f"permission_mode must be one of {list(control.PERMISSION_MODES)}")
+    if permission_mode not in control.permission_modes(config):
+        raise ValueError(f"permission_mode must be one of {list(control.permission_modes(config))}")
     path = control.resolve_allowed_dir(config, cwd)
     if path is None:
         raise ToolError(
@@ -821,7 +832,7 @@ async def start_session(
         title: Session title (default: the jira_key).
         jira_key: Issue key stored in the session's meta.
         branch: Git branch the session is told to work on.
-        permission_mode: default, acceptEdits, plan or auto.
+        permission_mode: default, acceptEdits or plan ('auto' only if enabled in the config).
     """
     return await asyncio.to_thread(
         _errors(_start_session, "start_session"), cwd, prompt, title, jira_key, branch, permission_mode

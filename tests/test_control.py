@@ -154,7 +154,24 @@ def test_find_started_matches_title_and_time():
 
 @pytest.mark.parametrize("mode", ["bypassPermissions", "dontAsk"])
 def test_dangerous_permission_modes_are_not_offered(mode):
-    assert mode not in control.PERMISSION_MODES
+    assert mode not in control.permission_modes({"allow_auto_mode": True})
+
+
+def test_auto_mode_is_opt_in():
+    assert "auto" not in control.permission_modes(control.DEFAULT_CONFIG)
+    assert "auto" in control.permission_modes({"allow_auto_mode": True})
+
+
+def test_turn_has_ended_looks_at_the_newest_conversation_event():
+    done = [{"type": "assistant"}, {"type": "result"}, {"type": "control_request"}, {"type": "system"}]
+    assert control.turn_has_ended(done) is True
+    assert control.turn_has_ended([{"type": "result"}, {"type": "user"}]) is False
+    assert control.turn_has_ended([]) is False
+
+
+def test_aborted_result_is_interrupt_evidence():
+    aborted = {"type": "result", "subtype": "success", "terminal_reason": "aborted_streaming"}
+    assert control.interrupt_evidence([aborted]) is True
 
 
 def test_interrupt_evidence():

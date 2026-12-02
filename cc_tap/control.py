@@ -18,13 +18,33 @@ DEFAULT_CONFIG = {
     "claude_bin": "claude",
     # Optional settings file (e.g. deny rules) passed to every started session with --settings.
     "session_settings_file": "",
+    # 'auto' lets a classifier approve actions using the user's own allow rules, which may be
+    # broad; start_session offers it only if this is set.
+    "allow_auto_mode": False,
     # Put in front of every message and prompt sent by cc-tap, so it is not mistaken for the user's.
     "sender_tag": "[orchestrator]",
     # Pass --remote-control to started sessions; without Remote Control cc-tap cannot see them.
     "start_with_remote_control": True,
 }
 # bypassPermissions and dontAsk are deliberately not offered.
-PERMISSION_MODES = ("default", "acceptEdits", "plan", "auto")
+PERMISSION_MODES = ("default", "acceptEdits", "plan")
+
+
+def permission_modes(config: dict) -> tuple[str, ...]:
+    return (*PERMISSION_MODES, "auto") if config.get("allow_auto_mode") else PERMISSION_MODES
+
+
+def turn_has_ended(events: list[dict]) -> bool:
+    """Whether the newest conversation event is the end of a turn.
+
+    The session list keeps reporting 'running' for a few seconds after a turn ends.
+    """
+    for event in reversed(events):
+        if event.get("type") in ("user", "assistant", "result"):
+            return event.get("type") == "result"
+    return False
+
+
 RESPONSE_MAX_CHARS = 8000
 STARTED_BY = "orchestrator"
 
@@ -194,8 +214,10 @@ def interrupt_evidence(events: list[dict]) -> bool:
     for event in events:
         if event.get("type") == "control_request":
             continue  # the interrupt request itself
-        if event.get("type") == "result" and "interrupt" in str(event.get("subtype", "")).lower():
-            return True
+        if event.get("type") == "result":
+            reason = f"{event.get('subtype', '')} {event.get('terminal_reason', '')}".lower()
+            if "interrupt" in reason or "abort" in reason:
+                return True
         if "[Request interrupted" in json.dumps(event.get("message", ""), default=str):
             return True
     return False

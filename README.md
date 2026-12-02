@@ -82,6 +82,7 @@ Optional `~/.cc-tap/config.json`:
   "allowed_dirs": ["~/workspace/infra", "~/workspace/fb", "~/workspace/simple-rag"],
   "max_running": 5,
   "session_settings_file": "",
+  "allow_auto_mode": false,
   "sender_tag": "[orchestrator]",
   "claude_bin": "claude",
   "start_with_remote_control": true

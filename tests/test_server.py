@@ -493,9 +493,16 @@ def test_send_message_tags_the_text_and_audits_without_content(actions, tmp_path
 def test_send_message_refuses_offline_and_busy_sessions(actions, monkeypatch):
     assert tool("send_message", {"sid": "01B", "text": "hi"})["error"]["code"] == "offline"
     monkeypatch.setitem(SESSIONS[0], "status_bucket", "working")
+    actions.tail_events = [{"uuid": "1", "type": "assistant", "message": {"content": "working"}}]
     assert tool("send_message", {"sid": "01A", "text": "hi"})["error"]["code"] == "busy"
     assert actions.sent == []
     assert tool("send_message", {"sid": "01A", "text": "hi", "queue": True})["status"] == "sent"
+
+
+def test_send_message_is_not_busy_once_the_turn_has_ended(actions, monkeypatch):
+    monkeypatch.setitem(SESSIONS[0], "status_bucket", "working")
+    actions.tail_events = [{"uuid": "1", "type": "assistant"}, {"uuid": "2", "type": "result"}]
+    assert tool("send_message", {"sid": "01A", "text": "hi"})["status"] == "sent"
 
 
 def test_send_message_wait_returns_the_reply(actions, monkeypatch):
@@ -555,7 +562,23 @@ def test_refused_calls_are_audited(actions, tmp_path):
         ("start_session", "refused: cwd_not_allowed"),
     ]
     assert entries[0]["sid"] == "01B"
-    assert entries[1]["summary"] == "/tmp"
+    assert entries[0]["summary"].startswith("sha256:")
+    assert entries[1]["summary"].startswith("/tmp prompt sha256:")
+
+
+def test_start_session_offers_auto_mode_only_when_enabled(actions, starting, tmp_path):
+    args = {"cwd": str(starting), "prompt": "x", "permission_mode": "auto"}
+    assert tool("start_session", args)["error"]["code"] == "invalid_argument"
+    config = json.loads((tmp_path / "config.json").read_text())
+    (tmp_path / "config.json").write_text(json.dumps({**config, "allow_auto_mode": True}))
+    assert tool("start_session", args)["sid"] == "session_01NEW"
+
+
+def test_interrupt_marker_is_not_shown_as_a_user_message(fake):
+    fake.tail_events = [message(4, "user", "[Request interrupted by user]")]
+    out = text(call("read_session", {"sid": SID}))
+    assert "[INTERRUPTED 2026-11-04T10:00:00.000000Z]" in out
+    assert "[USER" not in out
 
 
 @pytest.fixture
