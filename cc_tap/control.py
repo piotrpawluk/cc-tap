@@ -169,30 +169,69 @@ def _outcome(events: list[dict], tools: list[str]) -> dict:
 _DENIED_RESULT_RE = re.compile(r"(?i)permission\b.{0,80}\bdenied|\bdenied by\b|\bblocked by\b|was blocked")
 
 
-def tool_outcomes(events: list[dict]) -> dict[str, str]:
-    """How each tool call ended, by tool_use id: ok, error, blocked (rule or hook) or denied (user)."""
+def _result_text(block: dict) -> str:
+    inner = block.get("content", "")
+    return inner if isinstance(inner, str) else json.dumps(inner, default=str, ensure_ascii=False)
+
+
+def tool_verdicts(events: list[dict]) -> dict[str, dict]:
+    """How each tool call ended, by tool_use id: {outcome, by, text}.
+
+    outcome is ok, error, blocked (a rule or hook refused the call) or denied (the user did);
+    `by` names what refused it when the API says so ('hook', 'rule', 'user').
+
+    The API states the permission decision for each tool result in `tool_result_meta`; that is
+    used when present. Otherwise the decision is read from the user's answers to permission
+    requests and, as a last resort, from the wording of the result.
+    """
     refused_by_user = set()
     for event in events:
         if event.get("type") == "control_response":
             answer = (event.get("response") or {}).get("response")
             if isinstance(answer, dict) and answer.get("behavior") == "deny":
                 refused_by_user.add(str(answer.get("toolUseID") or answer.get("tool_use_id") or ""))
-    outcomes: dict[str, str] = {}
+    verdicts: dict[str, dict] = {}
     for event in events:
+        stated: dict[str, dict] = {}
+        for meta in event.get("tool_result_meta") or []:
+            decision = meta.get("permission_decision") if isinstance(meta, dict) else None
+            if isinstance(decision, dict) and decision.get("decision"):
+                stated[str(meta.get("id"))] = meta
         content = (event.get("message") or {}).get("content", [])
         for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict) or block.get("type") != "tool_result":
                 continue
-            inner = block.get("content", "")
-            text = inner if isinstance(inner, str) else json.dumps(inner, default=str, ensure_ascii=False)
             tool_id = str(block.get("tool_use_id"))
-            if tool_id in refused_by_user or "user doesn't want to proceed" in text:
-                outcomes[tool_id] = "denied"
+            text = _result_text(block)
+            meta = stated.get(tool_id)
+            by = None
+            if meta is not None:
+                decision = meta["permission_decision"]
+                if decision.get("decision") != "reject":
+                    outcome = "error" if block.get("is_error") else "ok"
+                elif (
+                    meta.get("non_execution_kind") == "user-rejected"
+                    or decision.get("source") == "user_reject"
+                ):
+                    outcome, by = "denied", "user"
+                else:
+                    by = str(
+                        meta.get("refused_by") or decision.get("reason_type") or decision.get("source") or ""
+                    )
+                    outcome = "blocked"
+            elif tool_id in refused_by_user or "user doesn't want to proceed" in text:
+                outcome, by = "denied", "user"
             elif _DENIED_RESULT_RE.search(text):
-                outcomes[tool_id] = "blocked"
+                outcome = "blocked"
             else:
-                outcomes[tool_id] = "error" if block.get("is_error") else "ok"
-    return outcomes
+                outcome = "error" if block.get("is_error") else "ok"
+            verdicts[tool_id] = {"outcome": outcome, "by": by or None, "text": text}
+    return verdicts
+
+
+def tool_outcomes(events: list[dict]) -> dict[str, str]:
+    """How each tool call ended, by tool_use id: ok, error, blocked or denied."""
+    return {tool_id: verdict["outcome"] for tool_id, verdict in tool_verdicts(events).items()}
 
 
 def _short(text: str, limit: int = 300) -> str:
@@ -204,38 +243,30 @@ def _short(text: str, limit: int = 300) -> str:
 
 
 def blocked_tools(events: list[dict]) -> list[dict]:
-    """Tool calls stopped by a permission rule or a hook, as {text, message}.
+    """Tool calls stopped by a permission rule or a hook, as {text, message, by}.
 
-    Found in the tool results the session received, because a rule or hook raises no
-    permission request. Calls the user refused are not listed here: they are in
+    A rule or hook raises no permission request, so these are found in the tool results the
+    session received. Calls the user refused are not listed here: they are in
     `permission_denied`, so a policy block and the user's own decision stay apart.
     """
-    refused_by_user = set()
-    for event in events:
-        if event.get("type") == "control_response":
-            answer = (event.get("response") or {}).get("response")
-            if isinstance(answer, dict) and answer.get("behavior") == "deny":
-                refused_by_user.add(str(answer.get("toolUseID") or answer.get("tool_use_id") or ""))
     calls: dict[str, dict] = {}
-    out = []
     for event in events:
         content = (event.get("message") or {}).get("content", [])
-        if not isinstance(content, list) or event.get("parent_tool_use_id"):
+        if event.get("parent_tool_use_id") or not isinstance(content, list):
             continue
         for block in content:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "tool_use":
+            if isinstance(block, dict) and block.get("type") == "tool_use":
                 calls[str(block.get("id"))] = block
-            elif block.get("type") == "tool_result":
-                inner = block.get("content", "")
-                text = inner if isinstance(inner, str) else json.dumps(inner, default=str, ensure_ascii=False)
-                tool_id = str(block.get("tool_use_id"))
-                by_user = tool_id in refused_by_user or "user doesn't want to proceed" in text
-                if _DENIED_RESULT_RE.search(text) and not by_user:
-                    call = calls.get(tool_id, {})
-                    described = model.describe_action(str(call.get("name") or "?"), call.get("input"))
-                    out.append({"text": described["text"], "message": _short(text)})
+    out = []
+    for tool_id, verdict in tool_verdicts(events).items():
+        if verdict["outcome"] != "blocked":
+            continue
+        call = calls.get(tool_id, {})
+        described = model.describe_action(str(call.get("name") or "?"), call.get("input"))
+        item = {"text": described["text"], "message": _short(verdict["text"])}
+        if verdict["by"]:
+            item["by"] = verdict["by"]
+        out.append(item)
     return out
 
 

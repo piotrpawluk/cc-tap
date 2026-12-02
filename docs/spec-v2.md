@@ -155,8 +155,10 @@ Wynik tury (`send_message` z `wait` oraz `wait_session`):
 | `response`, `response_so_far` | tekst odpowiedzi sesji, końcówka do 8000 znaków |
 | `pending` | opis tego, na co sesja czeka |
 | `tools_used` | nazwy narzędzi wywołanych w turze |
-| `tools_blocked` | wywołania zatrzymane regułą lub hookiem: polecenie i komunikat |
+| `tools_blocked` | wywołania zatrzymane regułą lub hookiem: polecenie, komunikat i `by` (`hook` albo źródło reguły), gdy API to podaje |
 | `permission_denied` | prośby o zgodę, które Peter odrzucił |
+
+O tym, czy wywołanie się wykonało, zostało zablokowane czy odrzucone, cc-tap dowiaduje się z decyzji o uprawnieniach, którą API podaje przy wyniku narzędzia (`tool_result_meta`). Gdy tego pola brak, korzysta z odpowiedzi Petera na prośby o zgodę, a w ostateczności z treści komunikatu.
 
 `status: idle` nie oznacza, że polecenie zostało wykonane. Orkiestrator sprawdza `tools_blocked` i `permission_denied`, a przy pustym `tools_used` czyta odpowiedź: sesja potrafi odmówić sama, np. powtórzenia polecenia, które Peter przed chwilą odrzucił.
 
