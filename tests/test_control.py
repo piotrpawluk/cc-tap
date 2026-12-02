@@ -405,3 +405,121 @@ def test_wording_is_still_used_when_the_api_states_no_decision():
     ]
     assert control.tool_outcomes(events) == {"t1": "blocked"}
     assert "by" not in control.blocked_tools(events)[0]
+
+
+def tasks_changed(uuid, *descriptions, ambient=False):
+    tasks = [{"task_id": f"b{i}", "description": d, "ambient": ambient} for i, d in enumerate(descriptions)]
+    return {"uuid": uuid, "type": "system", "subtype": "background_tasks_changed", "tasks": tasks}
+
+
+def result(uuid):
+    return {"uuid": uuid, "type": "result"}
+
+
+def test_turn_that_ends_with_a_background_task_is_not_over():
+    first = [
+        assistant("1", "waiting for the pipeline"),
+        tasks_changed("2", "Wait for the tag pipeline"),
+        result("3"),
+    ]
+    stream = Stream([first, [], [tasks_changed("4"), assistant("5", "deployed"), result("6")]])
+    out = wait(stream)
+    assert out["status"] == "idle"
+    assert out["response"] == "waiting for the pipeline\n\ndeployed"
+
+
+def test_timeout_during_a_background_task_reports_running_with_the_task():
+    stream = Stream(
+        [[assistant("1", "waiting"), tasks_changed("2", "Wait for the QA deploy job"), result("3")]]
+    )
+    out = wait(stream, timeout_s=8)
+    assert out["status"] == "running"
+    assert out["timed_out"] is True
+    assert out["background_tasks"] == ["Wait for the QA deploy job"]
+
+
+def test_ambient_tasks_do_not_keep_a_turn_open():
+    watcher = tasks_changed("1", "live updates for artifact", ambient=True)
+    assert wait(Stream([[watcher, assistant("2", "ok"), result("3")]]))["status"] == "idle"
+
+
+def test_tasks_that_finish_without_a_new_turn_end_the_wait():
+    stream = Stream(
+        [[tasks_changed("1", "sleep"), assistant("2", "started"), result("3")], [tasks_changed("4")]]
+    )
+    out = wait(stream, timeout_s=200)
+    assert out["status"] == "idle"
+    assert out["response"] == "started"
+
+
+def test_no_sign_of_life_ends_the_wait_early_and_says_so():
+    ticks = iter(range(10_000))
+    stream = Stream([])
+    out = control.wait_for_reply(
+        stream, SID, "c0", 500, sleep=lambda s: None, clock=lambda: next(ticks), pickup_timeout_s=10
+    )
+    assert out["no_worker_activity"] is True
+    assert out["timed_out"] is True
+    assert len(stream.cursors) < 12
+
+
+def test_client_queries_are_not_a_sign_of_life():
+    query = {"uuid": "1", "type": "control_request", "request": {"subtype": "get_context_usage"}}
+    typed = {"uuid": "2", "type": "user", "message": {"content": "[orchestrator] go"}}
+    assert control.from_worker(query) is False
+    assert control.from_worker(typed) is False
+    assert control.from_worker(tool_result("3", "t1", "ok")) is True
+    assert control.from_worker(tool_request("4", "r1")) is True
+
+
+def test_wait_for_any_returns_the_first_session_to_finish():
+    ticks = iter(range(10_000))
+    streams = {
+        "a": [[assistant("1", "slow")], [], [result("2")]],
+        "b": [[assistant("3", "fast")], [result("4")]],
+    }
+
+    class Multi:
+        def get_events_page(self, session_id, params=None):
+            batches = streams[session_id]
+            return {"data": batches.pop(0) if batches else [], "has_more": False}
+
+    watchers = {sid: control.TurnWatcher("c0", clock=lambda: next(ticks)) for sid in streams}
+    sid, out = control.wait_for_any(Multi(), watchers, 100, sleep=lambda s: None, clock=lambda: next(ticks))
+    assert sid == "b"
+    assert out["response"] == "fast"
+
+
+def test_wait_for_any_gives_up_after_the_timeout():
+    ticks = iter(range(10_000))
+    watchers = {"a": control.TurnWatcher("c0", clock=lambda: next(ticks))}
+    waited = control.wait_for_any(Stream([]), watchers, 5, sleep=lambda s: None, clock=lambda: next(ticks))
+    assert waited == (None, None)
+
+
+def test_observe_reads_facts_from_events():
+    events = [
+        {"type": "system", "subtype": "status", "permissionMode": "bypassPermissions"},
+        {"type": "user", "created_at": "t1", "message": {"content": "[orchestrator] open the MR"}},
+        {
+            **assistant("1", "Opened  https://gitlab.com/g/p/-/merge_requests/199 for review."),
+            "created_at": "t2",
+        },
+        tasks_changed("2", "Wait for CI"),
+    ]
+    seen = control.observe(events)
+    assert seen["permission_mode"] == "bypassPermissions"
+    assert seen["last_user_at"] == "t1"
+    assert seen["last_assistant_at"] == "t2"
+    assert seen["preview"] == "Opened https://gitlab.com/g/p/-/merge_requests/199 for review."
+    assert seen["mr_urls"] == ["https://gitlab.com/g/p/-/merge_requests/199"]
+    assert seen["background_tasks"] == ["Wait for CI"]
+    assert seen["turn_open"] is True
+
+
+def test_published_links_win_over_mentioned_ones():
+    url = "https://gitlab.com/g/p/-/merge_requests/200"
+    published = {"type": "system", "subtype": "code_change_published", "url": url}
+    events = [assistant("1", "see https://gitlab.com/g/other/-/merge_requests/7"), published]
+    assert control.observe(events)["mr_urls"] == [url]
+    assert control.observe([{"type": "result"}]) == {"turn_open": False}
