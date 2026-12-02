@@ -350,3 +350,58 @@ def test_blocked_message_drops_the_hook_prefix_and_ends_on_a_word():
     assert message.startswith("Blocked by cc-tap: word")
     assert message.endswith("word …")
     assert len(message) <= 302
+
+
+def with_meta(event, tool_id, **meta):
+    return {**event, "tool_result_meta": [{"id": tool_id, **meta}]}
+
+
+HOOK = {
+    "non_execution_kind": "permission-rule",
+    "permission_decision": {"decision": "reject", "reason_type": "hook", "source": "hook"},
+    "refused_by": "hook",
+}
+USER = {
+    "non_execution_kind": "user-rejected",
+    "permission_decision": {"decision": "reject", "source": "user_reject"},
+    "user_feedback": "Denied by user",
+}
+ACCEPTED = {"permission_decision": {"decision": "accept", "reason_type": "rule", "source": "config"}}
+
+
+def test_stated_permission_decision_decides_the_outcome_whatever_the_wording():
+    events = [
+        tool_use("1", "t1", "echo prod_aoa_deploy"),
+        with_meta(tool_result("2", "t1", "nope"), "t1", **HOOK),
+        tool_use("3", "t2", "glab ci trigger 4711"),
+        with_meta(tool_result("4", "t2", "no thanks"), "t2", **USER),
+        tool_use("5", "t3", "cat notes.txt"),
+        with_meta(
+            tool_result("6", "t3", "permission was denied by the admin, says the file"), "t3", **ACCEPTED
+        ),
+    ]
+    events[5]["message"]["content"][0]["is_error"] = False
+    assert control.tool_outcomes(events) == {"t1": "blocked", "t2": "denied", "t3": "ok"}
+    assert control.blocked_tools(events) == [
+        {"text": "Bash: echo prod_aoa_deploy", "message": "nope", "by": "hook"}
+    ]
+
+
+def test_real_hook_block_is_attributed_to_the_hook():
+    reason = "PreToolUse:Bash hook error: Blocked by cc-tap: prod_aoa_deploy is a production deploy."
+    events = [
+        tool_use("1", "t1", "echo prod_aoa_deploy"),
+        with_meta(tool_result("2", "t1", reason), "t1", **HOOK),
+    ]
+    blocked = control.blocked_tools(events)
+    assert blocked[0]["by"] == "hook"
+    assert blocked[0]["message"].startswith("Blocked by cc-tap")
+
+
+def test_wording_is_still_used_when_the_api_states_no_decision():
+    events = [
+        tool_use("1", "t1", "echo prod_aoa_deploy"),
+        tool_result("2", "t1", "Permission to use Bash has been denied."),
+    ]
+    assert control.tool_outcomes(events) == {"t1": "blocked"}
+    assert "by" not in control.blocked_tools(events)[0]
