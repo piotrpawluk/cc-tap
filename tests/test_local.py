@@ -43,10 +43,29 @@ def test_finds_transcript_by_event_id(root):
     assert find_transcript(["nope", "ev-2"], root=root) == (target, "event_id")
 
 
-def test_finds_transcript_by_task_path_without_searching(root):
-    target = write(root, ENCODED, LOCAL_ID, [line("unrelated")])
-    text = f'"output_file": "/private/tmp/claude-501/{ENCODED}/{LOCAL_ID}/tasks/b1.output"'
-    assert find_transcript([], text, root=root) == (target, "task_path")
+TASK_PATH = f'"output_file": "/private/tmp/claude-501/{ENCODED}/{LOCAL_ID}/tasks/b1.output"'
+
+
+def test_task_path_counts_when_the_file_also_holds_an_event_id(root):
+    target = write(root, ENCODED, LOCAL_ID, [line("ev-1")])
+    assert find_transcript(["ev-1"], TASK_PATH, root=root) == (target, "task_path")
+
+
+def test_event_id_match_wins_over_a_task_path_from_replayed_history(root):
+    write(root, ENCODED, LOCAL_ID, [line("someone-else")])
+    own = write(root, ENCODED, "bbbbbbbb-0000-0000-0000-000000000000", [line("ev-1")])
+    assert find_transcript(["ev-1"], TASK_PATH, root=root) == (own, "event_id")
+
+
+def test_task_path_alone_is_reported_as_unverified(root):
+    target = write(root, ENCODED, LOCAL_ID, [line("someone-else")])
+    assert find_transcript(["ev-1"], TASK_PATH, root=root) == (target, "task_path_unverified")
+
+
+def test_transcripts_older_than_the_session_are_skipped(root):
+    write(root, ENCODED, LOCAL_ID, [line("ev-1")], mtime=1_000)
+    assert find_transcript(["ev-1"], root=root, not_before=2_000) == (None, "not_found")
+    assert find_transcript(["ev-1"], root=root, not_before=500)[1] == "event_id"
 
 
 def test_event_id_in_the_middle_of_a_large_file_needs_the_full_scan(root, monkeypatch):
@@ -133,3 +152,17 @@ def test_local_info_reports_when_nothing_matches(root, tmp_path):
         "transcript": None,
         "linked_by": "not_found",
     }
+
+
+def test_unverified_link_is_not_saved(root, tmp_path):
+    write(root, ENCODED, LOCAL_ID, [line("someone-else")])
+    links, cursors = LinkStore(tmp_path / "links.json"), CursorStore(tmp_path / "cursors.json")
+
+    class Page:
+        def get_events_page(self, session_id, params=None):
+            return {
+                "data": [{"uuid": "ev-1", "output_file": f"/tmp/claude-501/{ENCODED}/{LOCAL_ID}/tasks/x"}]
+            }
+
+    assert local_info(Page(), SID, links, cursors, root)["linked_by"] == "task_path_unverified"
+    assert links.get(SID) == ""

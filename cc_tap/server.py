@@ -197,6 +197,8 @@ def _slim(session: dict) -> dict:
             ctx[key] = "<omitted>"
     if ctx:
         out["session_context"] = ctx
+    if out.get("session_url"):
+        out["session_url"] = "<omitted>"  # carries an access token for the session
     ext = dict(out.get("external_metadata") or {})
     for key in ("permission_mode_device_proof", "turn_handoff", "post_turn_summary"):
         if key in ext:
@@ -275,7 +277,10 @@ def get_session_info(sid: str = "", session_id: str = "") -> str:
     session_id = _resolve_sid(sid, session_id)
     s = _slim(_with_retry(lambda c: c.get_session(session_id)))
     if s.get("environment_kind") == "bridge":
-        s["local"] = _with_retry(lambda c: local_info(c, session_id, LinkStore(), CursorStore()))
+        created_at = s.get("created_at", "")
+        s["local"] = _with_retry(
+            lambda c: local_info(c, session_id, LinkStore(), CursorStore(), created_at=created_at)
+        )
     return _dumps(s, indent=2)
 
 

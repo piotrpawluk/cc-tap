@@ -18,6 +18,7 @@ _NOT_SECRET_VALUES = {"true", "false", "null", "none", "yes", "no"}
 _TOKEN_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL),
     re.compile(r"\bglpat-[A-Za-z0-9_-]{10,}"),
+    re.compile(r"\bcshk_[A-Za-z0-9_-]{10,}"),
     re.compile(r"\bgl(?:sa|pt|dt|rt|cbt|ptt|ft|imt|agent|oas)[-_][A-Za-z0-9_-]{10,}"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),

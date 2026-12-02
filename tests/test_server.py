@@ -304,7 +304,9 @@ def test_labels_keep_their_timestamp_whatever_the_text_says(fake, stamp, body):
 
 def test_get_session_info_adds_local_block_for_local_sessions_only(fake, monkeypatch):
     monkeypatch.setattr(
-        server, "local_info", lambda c, sid, links, cursors: {"cwd": "/w/infra", "branch": "main"}
+        server,
+        "local_info",
+        lambda c, sid, links, cursors, created_at="": {"cwd": "/w/infra", "branch": "main"},
     )
     monkeypatch.setattr(fake, "get_session", lambda sid: {"id": sid, "environment_kind": "bridge"})
     assert json.loads(text(call("get_session_info", {"sid": SID})))["local"] == {
@@ -314,3 +316,10 @@ def test_get_session_info_adds_local_block_for_local_sessions_only(fake, monkeyp
 
     monkeypatch.setattr(fake, "get_session", lambda sid: {"id": sid, "environment_kind": "anthropic_cloud"})
     assert "local" not in json.loads(text(call("get_session_info", {"sid": SID})))
+
+
+def test_session_url_is_omitted(fake, monkeypatch):
+    url = "https://claude.ai/code/" + "cshk_" + "01RiC13FpSVnVUEYVNWah9hPsecretsuffix"
+    monkeypatch.setattr(fake, "get_session", lambda sid: {"id": sid, "session_url": url})
+    out = text(call("get_session_info", {"sid": SID}))
+    assert "cshk_" not in out
