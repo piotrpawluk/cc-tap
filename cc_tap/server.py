@@ -544,7 +544,10 @@ def list_sessions(
     """List Claude Code sessions as JSON objects with cwd, branch, status and Jira key.
 
     By default only local (Remote Control) sessions active in the last 14 days are listed.
-    A local session whose process is not running has status 'offline'.
+    A session with no attached process is 'offline', an archived one 'archived'; neither can
+    take a message (worker_alive false). 'repo', 'branch' and 'worktree' describe the
+    repository the session really works in, which for a session started in an umbrella
+    folder is not its cwd; 'repos' lists all of them.
 
     Args:
         status: Keep only these statuses: running, idle, waiting_question, waiting_permission,
