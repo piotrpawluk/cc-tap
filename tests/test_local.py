@@ -4,6 +4,7 @@ import json
 import os
 
 import pytest
+import requests
 
 from cc_tap import local
 from cc_tap.local import LinkStore, find_transcript, local_info, read_local_info
@@ -234,3 +235,26 @@ def test_link_many_leaves_the_rest_for_the_next_call_when_out_of_time(root, stor
     result, pending = local.link_many(api, sessions, *stores, root)
     assert set(result) == {"session_A", "session_B"}
     assert pending == 0
+
+
+def test_link_many_gives_up_on_sessions_whose_events_cannot_be_read(root, stores):
+    write(root, ENCODED, "t1", [uuid_line(U1, "/w/infra")])
+
+    class Flaky(Pages):
+        def get_events_page(self, session_id, params=None):
+            if session_id == "session_B":
+                self.calls.append(session_id)
+                response = requests.Response()
+                response.status_code = 404
+                raise requests.HTTPError(response=response)
+            return super().get_events_page(session_id, params)
+
+    api = Flaky({"session_A": [U1]})
+    sessions = [{"id": "session_A"}, {"id": "session_B"}]
+    result, pending = local.link_many(api, sessions, *stores, root)
+    assert list(result) == ["session_A"]
+    assert pending == 0
+
+    api.calls.clear()
+    assert local.link_many(api, sessions, *stores, root)[1] == 0
+    assert api.calls == []

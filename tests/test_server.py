@@ -428,6 +428,7 @@ def test_set_meta_then_board(v2, tmp_path):
         "jira_key": "PC-866",
         "stage": "mr_open",
         "status": "waiting_permission",
+        "title": "service-account-jira-auth",
         "sid": "session_01A",
         "pending": "Approve deploy to QA",
         "mr_url": "https://gl/mr/1",
@@ -462,3 +463,29 @@ def test_get_session_maps_missing_session_to_not_found(v2, monkeypatch):
 
     monkeypatch.setattr(v2, "get_session", missing)
     assert json.loads(text(call("get_session", {"sid": "01Z"})))["error"]["code"] == "not_found"
+
+
+def test_malformed_sid_is_an_invalid_argument_not_a_bridge_error(v2, monkeypatch):
+    import requests
+
+    def rejected(sid):
+        response = requests.Response()
+        response.status_code = 400
+        raise requests.HTTPError(response=response)
+
+    monkeypatch.setattr(v2, "get_session", rejected)
+    error = json.loads(text(call("get_session", {"sid": "session_01NieIstniejeAAAAAAAAAAAAAA"})))["error"]
+    assert error["code"] == "invalid_argument"
+    assert "Retrying will not help" in error["hint"]
+
+
+def test_shared_transcript_does_not_set_last_activity(v2, monkeypatch):
+    shared = {"cwd": "/w/infra", "transcript": "/t/x.jsonl", "transcript_modified_at": "2999-06-01T00:00:00Z"}
+
+    def many(client, sessions, links, cursors):
+        return {s["id"]: dict(shared) for s in sessions}, 0
+
+    monkeypatch.setattr(server, "link_many", many)
+    by_sid = {s["sid"]: s for s in listed()["sessions"]}
+    assert by_sid["session_01A"]["last_activity_at"] == "2999-01-03T00:00:00Z"
+    assert by_sid["session_01B"]["last_activity_at"] == "2999-01-02T00:00:00Z"

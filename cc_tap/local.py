@@ -259,6 +259,7 @@ def link_many(
     owner: dict[bytes, str] = {}
     hinted: dict[Path, None] = {}
     fetched: list[dict] = []
+    unreadable = 0
     deadline = clock() + api_budget_s
     for session in todo:
         if clock() > deadline:
@@ -266,6 +267,10 @@ def link_many(
         try:
             page = client.get_events_page(session["id"], {"limit": 50}).get("data", [])
         except requests.HTTPError:
+            # The API will not serve this session's events (typically an old session):
+            # it cannot be linked, and asking again on every call would never finish.
+            links.set(session["id"], f"{NEGATIVE_PREFIX}{time.time():.0f}")
+            unreadable += 1
             continue
         fetched.append(session)
         for event_id in [e.get("uuid", "") for e in page] + [cursors.get(session["id"])]:
@@ -300,4 +305,4 @@ def link_many(
         for sid in unresolved:
             links.set(sid, f"{NEGATIVE_PREFIX}{time.time():.0f}")
         unresolved = set()
-    return result, len(todo) - len(fetched) + len(unresolved)
+    return result, len(todo) - len(fetched) - unreadable + len(unresolved)

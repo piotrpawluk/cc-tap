@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -254,6 +255,12 @@ def _errors(fn):
             return _error("invalid_argument", str(e))
         except req_lib.HTTPError as e:
             status = e.response.status_code if e.response is not None else None
+            if status == 400:
+                return _error(
+                    "invalid_argument",
+                    "The session API rejected the request (HTTP 400).",
+                    "The sid is probably malformed; copy it from list_sessions. Retrying will not help.",
+                )
             if status == 404:
                 return _error("not_found", "No such session.", "Check the sid with list_sessions.")
             return _error(
@@ -287,6 +294,11 @@ def _session_objects(origin: str, updated_after: str) -> tuple[list[dict], int]:
 
     local_raws = [r for r in raws if model.origin(r) == "local"]
     local, unlinked = _with_retry(lambda c: link_many(c, local_raws, LinkStore(), CursorStore()))
+    # A transcript shared by several API sessions says nothing about when each was last active.
+    uses = Counter(info.get("transcript") for info in local.values())
+    for info in local.values():
+        if uses[info.get("transcript")] > 1:
+            info.pop("transcript_modified_at", None)
     meta = model.MetaStore()
     sessions = [model.build(r, local.get(r["id"]), meta.get(r["id"])) for r in raws]
     sessions.sort(key=lambda s: s["last_activity_at"] or "", reverse=True)
@@ -373,10 +385,9 @@ def board(cwd_prefix: str = "", updated_after: str = "") -> str:
             "jira_key": s["meta"]["jira_key"],
             "stage": s["meta"]["stage"],
             "status": s["status"],
+            "title": s["title"][:40],
             "sid": s["sid"],
         }
-        if not row["jira_key"]:
-            row["title"] = s["title"][:40]
         if s["pending"]:
             row["pending"] = s["pending"]["text"][:80]
         if s["meta"]["mr_url"]:
