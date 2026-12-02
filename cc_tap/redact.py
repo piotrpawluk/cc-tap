@@ -39,13 +39,29 @@ _ASSIGN_RE = re.compile(
 _EMAIL_PAIR_RE = re.compile(r"([\w.+-]+@[\w-]+(?:\.[\w-]+)+)(\s*[/|:]\s*)([^\s/|:,;]{4,})")
 # Free-text credentials: after a word such as "creds" or "hasło", password-looking words nearby.
 _CREDS_HINT_RE = re.compile(r"(?i)\b(?:creds|credentials?|logins?|passwords?|has[łl][oa]|dane logowania)\b")
-_CREDS_WINDOW = 300
+_CREDS_WINDOW = 600
 _WORD_RE = re.compile(r"[^\s,;()\[\]{}<>\"']+")
+# A line holding exactly "<login> / <password>".
+_PAIR_LINE_RE = re.compile(r"(?m)^([ \t]*\S+[ \t]+/[ \t]+)(\S{4,})([ \t]*)$")
+# Words that look random but are identifiers, not passwords.
+_NOT_PASSWORD_RE = re.compile(
+    r"(?i)^(?:"
+    r"\d{4}-\d\d-\d\d(?:[T ][\d:.]+(?:Z|[+-]\d\d:?\d\d)?)?"  # date or timestamp
+    r"|\d\d:\d\d(?::\d\d)?(?:\.\d+)?Z?"  # time
+    r"|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"  # UUID
+    r"|[0-9a-f]{7,64}"  # hash
+    r"|[a-z]+_[A-Za-z0-9]+"  # prefixed ID: toolu_…, req_…, msg_…, session_…
+    r"|v?\d+(?:\.\d+)+\S*"  # version
+    r"|[A-Z]+-\d+"  # issue key
+    r")$"
+)
 
 
 def _looks_like_password(word: str) -> bool:
     word = word.rstrip(".:")
-    if not 6 <= len(word) <= 64 or "/" in word or "\\" in word or MASK in word:
+    if not 6 <= len(word) <= 64 or MASK in word or _NOT_PASSWORD_RE.match(word):
+        return False
+    if any(c in word for c in "/\\=:"):  # paths, URLs, key=value, times
         return False
     has_lower = any(c.islower() for c in word)
     has_upper = any(c.isupper() for c in word)
@@ -59,11 +75,18 @@ def _mask_near_hints(text: str) -> str:
     if not spans:
         return text
 
-    def replace(match: re.Match) -> str:
-        near = any(start <= match.start() < end for start, end in spans)
-        return MASK if near and _looks_like_password(match.group(0)) else match.group(0)
+    def near(position: int) -> bool:
+        return any(start <= position < end for start, end in spans)
 
-    return _WORD_RE.sub(replace, text)
+    def pair(match: re.Match) -> str:
+        if not near(match.start()):
+            return match.group(0)
+        return f"{match.group(1)}{MASK}{match.group(3)}"
+
+    def word(match: re.Match) -> str:
+        return MASK if near(match.start()) and _looks_like_password(match.group(0)) else match.group(0)
+
+    return _WORD_RE.sub(word, _PAIR_LINE_RE.sub(pair, text))
 
 
 def _assign(match: re.Match) -> str:

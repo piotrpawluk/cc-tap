@@ -93,3 +93,39 @@ def test_passwords_written_after_a_credentials_hint_are_masked():
 def test_password_looking_words_without_a_hint_are_left_alone():
     text = "renamed getUser2Name to fetchUserV2 in Base64Url.ts"
     assert redact_text(text) == text
+
+
+def test_login_slash_password_lines_after_a_creds_heading_are_masked():
+    text = (
+        "creds (test accounts on QA - no security issues):\n"
+        "KC:\n"
+        "anna.nowak12 / Zima2026\n"
+        "iPrescribe:\n"
+        "drtest7 / Zima2026\n"
+        "/Users/p/Downloads/note.mp3\n"
+        "I have Chrome running with a tab logged into QA - how can I fix the automation extension?"
+    )
+    out = redact_text(text)
+    assert "Zima2026" not in out
+    assert out.count(MASK) == 2
+    assert "anna.nowak12 / " in out
+    assert "drtest7 / " in out
+    assert "/Users/p/Downloads/note.mp3" in out
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        "2026-11-16T16:57:31.888988Z",
+        "16:57:31",
+        "toolu_011Fj1PfqXypKMKbrWRm9pyX",
+        "req_011CeSrWnoZt7j8ta2C4mbU4",
+        "8180b87d-6e7b-4579-b302-6b5ad7e766eb",
+        "2.1.334",
+        "PC-1021",
+        "9863b05",
+    ],
+)
+def test_identifiers_near_a_credentials_hint_are_not_masked(word):
+    text = f"login flow fixed, see <id>{word}</id> and {word} for details"
+    assert redact_text(text) == text

@@ -51,6 +51,26 @@ class CursorStore:
         tmp.replace(self.path)
 
 
+def extend_back(
+    client,
+    session_id: str,
+    buffer: list[dict],
+    anchor: str,
+    enough: Callable[[list[dict]], bool],
+    max_pages: int,
+) -> tuple[list[dict], int]:
+    """Prepend pages of older events, starting just before `anchor`, until `enough(buffer)`."""
+    pages = 0
+    while anchor and pages < max_pages and not enough(buffer):
+        data = client.get_events_page(session_id, {"before_id": anchor}).get("data", [])
+        if not data or data[0].get("uuid") == anchor:
+            break
+        buffer = data + buffer
+        anchor = data[0].get("uuid")
+        pages += 1
+    return buffer, pages
+
+
 def read_tail(
     client,
     store: CursorStore,
@@ -113,15 +133,9 @@ def read_tail(
             break
     save()
 
-    back_pages = 0
+    enough = lambda events: sum(1 for e in events if want(e)) >= n  # noqa: E731
     anchor = buffer[0].get("uuid") if buffer else start
-    while anchor and back_pages < max_back_pages and sum(1 for e in buffer if want(e)) < n:
-        data = client.get_events_page(session_id, {"before_id": anchor}).get("data", [])
-        if not data or data[0].get("uuid") == anchor:
-            break
-        buffer = data + buffer
-        anchor = data[0].get("uuid")
-        back_pages += 1
+    buffer, back_pages = extend_back(client, session_id, buffer, anchor, enough, max_back_pages)
 
     info = {
         "complete": complete,

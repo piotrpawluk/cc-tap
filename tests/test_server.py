@@ -206,3 +206,75 @@ def test_get_session_events_masks_secrets(fake):
     out = text(call("get_session_events", {"sid": SID}))
     assert "glpat-" not in out
     assert json.loads(out)["events"][0]["message"]["content"] == "***REDACTED***"
+
+
+def message(i, role="assistant", text=None):
+    return {
+        "uuid": f"00000000-0000-0000-0000-{i:012d}",
+        "type": role,
+        "created_at": f"2026-11-{i:02d}T10:00:00.000000Z",
+        "message": {"content": text or f"message {i}"},
+    }
+
+
+def test_read_session_never_masks_its_own_labels(fake):
+    fake.tail_events = [message(4, "user", "the login page is broken"), message(5, "user", "check now")]
+    out = text(call("read_session", {"sid": SID}))
+    assert "[USER 2026-11-04T10:00:00.000000Z] the login page is broken" in out
+    assert "[USER 2026-11-05T10:00:00.000000Z] check now" in out
+    assert "REDACTED" not in out
+
+
+def test_read_session_respects_max_chars_and_says_what_was_left_out(fake):
+    fake.tail_events = [message(i, text="x" * 500) for i in range(1, 11)]
+    out = text(call("read_session", {"sid": SID, "last_n": 10, "max_chars": 1200}))
+    body = out.split("\n\n", 1)[1]
+    assert len(body) <= 1200 + 300
+    assert "TRUNCATED to max_chars=1200" in out
+    assert "2026-11-10T10:00" in out
+    assert "2026-11-01T10:00" not in out
+    assert "Older events: call again with before=00000000-0000-0000-0000-0000000000" in out
+
+
+class History:
+    """Events endpoint over a fixed list, three events per page."""
+
+    def __init__(self, events):
+        self.events = events
+        self.calls = []
+
+    def get_events_page(self, session_id, params=None):
+        params = params or {}
+        self.calls.append(params)
+        ids = [e["uuid"] for e in self.events]
+        if "before_id" in params:
+            end = ids.index(params["before_id"])
+            return {"data": self.events[max(0, end - 3) : end], "has_more": end > 3}
+        start = ids.index(params["after_id"]) + 1 if "after_id" in params else 0
+        return {"data": self.events[start : start + 3], "has_more": start + 3 < len(self.events)}
+
+
+@pytest.fixture
+def history(monkeypatch, tmp_path):
+    api = History([message(i) for i in range(1, 21)])
+    monkeypatch.setattr(server, "_get_client", lambda: api)
+    monkeypatch.setenv("CC_TAP_STATE_DIR", str(tmp_path))
+    return api
+
+
+def test_read_session_before_a_date_returns_only_older_events(history):
+    out = text(call("read_session", {"sid": SID, "last_n": 2, "before": "2026-11-05"}))
+    assert "message 3" in out
+    assert "message 4" in out
+    assert "message 5" not in out
+    assert "message 2\n" not in out + "\n"
+    assert "Showing 2 conversation events (before 2026-11-05)" in out
+
+
+def test_read_session_before_an_event_id_reads_directly(history):
+    anchor = "00000000-0000-0000-0000-000000000010"
+    out = text(call("read_session", {"sid": SID, "last_n": 2, "before": anchor}))
+    assert history.calls[0] == {"before_id": anchor}
+    assert "message 8" in out
+    assert "message 9" in out
+    assert "message 10" not in out

@@ -3,6 +3,7 @@
 import argparse
 import json
 import logging
+import re
 import threading
 import time
 
@@ -12,7 +13,7 @@ from mcp.server.fastmcp import FastMCP
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
 from cc_tap.redact import redact, redact_text
-from cc_tap.tail import CursorStore, read_tail
+from cc_tap.tail import CursorStore, extend_back, read_tail
 
 logger = logging.getLogger(__name__)
 
@@ -76,15 +77,18 @@ def _dumps(value, **_ignored) -> str:
 
 
 def _render(event: dict) -> str | None:
-    """One line of conversation for an event, or None if it has nothing to show."""
+    """One line of conversation for an event, or None if it has nothing to show.
+
+    Secrets are masked in the message text only, never in the label cc-tap adds.
+    """
     ts = event.get("created_at", "")
     kind = event.get("type")
     if kind == "user":
         text = extract_text(event.get("message", {}).get("content", ""))
-        return f"[USER {ts}] {text}" if text.strip() else None
+        return f"[USER {ts}] {redact_text(text)}" if text.strip() else None
     if kind == "assistant":
         text = extract_text(event.get("message", {}).get("content", []))
-        return f"[ASSISTANT {ts}] {text}" if text.strip() else None
+        return f"[ASSISTANT {ts}] {redact_text(text)}" if text.strip() else None
     if kind == "result":
         cost = event.get("total_cost_usd", 0) or 0
         usage = event.get("usage") or {}
@@ -95,6 +99,57 @@ def _render(event: dict) -> str | None:
         error = " ERROR" if event.get("is_error") else ""
         return f"[RESULT{error} {ts}] cost=${cost:.4f} in={tokens_in} out={tokens_out}"
     return None
+
+
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+BEFORE_TIME_MAX_PAGES = 40
+BEFORE_ID_MAX_PAGES = 5
+
+
+def _conversation(session_id: str, n: int, before: str) -> tuple[list[dict], dict]:
+    """The n most recent events with something to show, optionally only those before a point.
+
+    `before` is an event ID (cheap: read directly) or an ISO date/time (the history is
+    walked backwards from its end until that time is reached).
+    """
+    shown = lambda e: _render(e) is not None  # noqa: E731
+    if _UUID_RE.match(before):
+        enough = lambda events: sum(1 for e in events if shown(e)) >= n  # noqa: E731
+        events, pages = _with_retry(
+            lambda c: extend_back(c, session_id, [], before, enough, BEFORE_ID_MAX_PAGES)
+        )
+        info = {"complete": True, "back_pages": pages, "newest_event_at": None, "reached_before": True}
+    else:
+        events, info = _tail(session_id, want=shown, n=n)
+        info["reached_before"] = True
+        if before:
+            older = lambda e: (e.get("created_at") or "") < before  # noqa: E731
+            enough = lambda events: sum(1 for e in events if shown(e) and older(e)) >= n  # noqa: E731
+            anchor = events[0].get("uuid") if events else ""
+            events, pages = _with_retry(
+                lambda c: extend_back(c, session_id, events, anchor, enough, BEFORE_TIME_MAX_PAGES)
+            )
+            info["back_pages"] = info.get("back_pages", 0) + pages
+            info["reached_before"] = bool(events) and older(events[0])
+            events = [e for e in events if older(e)]
+    return [e for e in events if shown(e)][-n:], info
+
+
+def _fit(lines: list[str], max_chars: int) -> tuple[list[str], int]:
+    """Keep the newest lines that fit in max_chars; cut the oldest kept one if needed."""
+    kept: list[str] = []
+    used = 0
+    for line in reversed(lines):
+        room = max_chars - used
+        if len(line) > room:
+            if room > 200 or not kept:
+                cut = max(room, 200)
+                kept.append(f"{line[:cut]}… [message cut, {len(line) - cut} more chars]")
+            break
+        kept.append(line)
+        used += len(line) + 2
+    kept.reverse()
+    return kept, len(lines) - len(kept)
 
 
 def _tail(session_id: str, want=None, n: int = 50) -> tuple[list[dict], dict]:
@@ -210,7 +265,9 @@ def get_session_info(sid: str = "", session_id: str = "") -> str:
 
 
 @mcp.tool()
-def read_session(sid: str = "", session_id: str = "", last_n: int = 20) -> str:
+def read_session(
+    sid: str = "", session_id: str = "", last_n: int = 20, before: str = "", max_chars: int = 8000
+) -> str:
     """Read recent conversation from a Claude Code session.
 
     Args:
@@ -218,16 +275,33 @@ def read_session(sid: str = "", session_id: str = "", last_n: int = 20) -> str:
         session_id: Deprecated alias of sid.
         last_n: Number of recent events to return (default 20). Only events with something to
             show count: messages with text, and results that carry a cost, token usage or an error.
+        before: Read events older than this point instead of the newest ones. Either an event ID
+            (as given in 'older events' of a previous result) or an ISO date/time such as
+            '2026-11-05' or '2026-11-04T20:00'.
+        max_chars: Upper bound on the size of the conversation text (default 8000). The newest
+            events are kept; the result says how many older ones were left out.
     """
     session_id = _resolve_sid(sid, session_id)
-    events, info = _tail(session_id, want=lambda e: _render(e) is not None, n=last_n)
+    before = before.strip()
+    events, info = _conversation(session_id, last_n, before)
 
-    recent = [line for line in map(_render, events) if line is not None][-last_n:]
+    lines, dropped = _fit([_render(e) for e in events], max_chars)
+    kept_events = events[len(events) - len(lines) :] if lines else []
 
-    header = f"Showing last {len(recent)} conversation events (newest event: {info['newest_event_at']}):\n"
+    notes = []
     if not info["complete"]:
-        header = f"WARNING: {_incomplete_note(info)}\n{header}"
-    return redact_text("\n\n".join([header, *recent]))
+        notes.append(f"WARNING: {_incomplete_note(info)}")
+    if before and not info["reached_before"]:
+        notes.append(f"WARNING: did not reach {before} within the paging limit; nothing that old was read.")
+    scope = f"before {before}" if before else "newest"
+    notes.append(f"Showing {len(lines)} conversation events ({scope}).")
+    if not before:
+        notes.append(f"Newest event of any kind in the session: {info['newest_event_at']}.")
+    if dropped:
+        notes.append(f"TRUNCATED to max_chars={max_chars}: {dropped} of the requested events left out.")
+    if kept_events:
+        notes.append(f"Older events: call again with before={kept_events[0].get('uuid')}")
+    return "\n\n".join(["\n".join(notes), *lines])
 
 
 @mcp.tool()
