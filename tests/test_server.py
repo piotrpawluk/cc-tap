@@ -26,19 +26,21 @@ RAW = {
 class FakeClient:
     def __init__(self):
         self.seen = []
+        self.tail_events = [
+            {"uuid": "1", "type": "system", "subtype": "init", "cwd": "/w/infra"},
+            {"uuid": "2", "type": "system", "subtype": "task_updated"},
+            {
+                "uuid": "3",
+                "type": "assistant",
+                "created_at": "2026-10-23T13:49:08Z",
+                "message": {"content": "hi"},
+            },
+        ]
+        self.tail_info = {"complete": True, "stopped": "end", "forward_events": 3, "newest_event_at": "t3"}
 
     def get_events(self, session_id, limit=1000):
         self.seen.append(session_id)
         return []
-
-    def get_events_with_info(self, session_id):
-        self.seen.append(session_id)
-        events = [
-            {"uuid": "1", "type": "system", "subtype": "init", "cwd": "/w/infra"},
-            {"uuid": "2", "type": "system", "subtype": "task_updated"},
-            {"uuid": "3", "type": "assistant"},
-        ]
-        return events, {"pages": 1, "complete": True, "stopped": "end", "count": 3}
 
     def get_events_page(self, session_id, params=None):
         self.params = params
@@ -56,6 +58,12 @@ class FakeClient:
 def fake(monkeypatch):
     client = FakeClient()
     monkeypatch.setattr(server, "_get_client", lambda: client)
+
+    def tail(session_id, want=None, n=50):
+        client.seen.append(session_id)
+        return client.tail_events, client.tail_info
+
+    monkeypatch.setattr(server, "_tail", tail)
     return client
 
 
@@ -133,12 +141,35 @@ def test_probe_events_runs_several_variants(fake):
     assert [v["sent_params"] for v in out] == [{"limit": "3"}, {"limit": "3", "order": "desc"}]
 
 
-def test_read_session_warns_when_history_is_incomplete(fake, monkeypatch):
-    events = [
-        {"uuid": "9", "type": "assistant", "created_at": "2026-10-23T13:49:08Z", "message": {"content": "hi"}}
-    ]
-    info = {"pages": 50, "complete": False, "stopped": "max_pages", "count": 1}
-    monkeypatch.setattr(fake, "get_events_with_info", lambda sid: (events, info))
+def test_read_session_warns_when_history_is_incomplete(fake):
+    fake.tail_info = {"complete": False, "stopped": "budget", "forward_events": 3, "newest_event_at": "t3"}
     out = text(call("read_session", {"sid": SID}))
     assert "INCOMPLETE" in out
     assert "[ASSISTANT 2026-10-23T13:49:08Z] hi" in out
+
+
+def test_send_and_wait_does_not_send_before_history_is_caught_up(fake):
+    fake.tail_info = {"complete": False, "stopped": "budget", "forward_events": 3, "newest_event_at": "t3"}
+    out = json.loads(text(call("send_and_wait", {"sid": SID, "message": "go"})))
+    assert out["status"] == "not_sent"
+    assert not hasattr(fake, "sent")
+
+
+def test_send_and_wait_polls_after_the_last_known_event(fake, monkeypatch):
+    polled = []
+
+    def page(session_id, params=None):
+        polled.append(params)
+        new = [
+            {"uuid": "3", "type": "assistant", "message": {"content": "old"}},
+            {"uuid": "4", "type": "assistant", "message": {"content": "answer"}},
+            {"uuid": "5", "type": "result"},
+        ]
+        return {"data": new, "has_more": False}
+
+    monkeypatch.setattr(fake, "get_events_page", page)
+    monkeypatch.setattr(fake, "send_message", lambda sid, msg: {}, raising=False)
+    monkeypatch.setattr(fake, "send_presence", lambda sid: 20, raising=False)
+    out = json.loads(text(call("send_and_wait", {"sid": SID, "message": "go", "poll_interval": 0})))
+    assert polled == [{"after_id": "3"}]
+    assert out == {"status": "complete", "response": "answer"}

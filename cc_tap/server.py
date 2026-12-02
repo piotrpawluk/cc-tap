@@ -11,6 +11,7 @@ from mcp.server.fastmcp import FastMCP
 
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
+from cc_tap.tail import CursorStore, read_tail
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,19 @@ def _with_retry(fn):
             client = _get_client()
             return fn(client)
         raise
+
+
+def _tail(session_id: str, want=None, n: int = 50) -> tuple[list[dict], dict]:
+    """Most recent events of a session (oldest first) and how they were read."""
+    return _with_retry(lambda c: read_tail(c, CursorStore(), session_id, want=want, n=n))
+
+
+def _incomplete_note(info: dict) -> str:
+    return (
+        f"history is INCOMPLETE: still catching up with a long session (read {info['forward_events']} "
+        f"events this call, newest from {info['newest_event_at']}). Later events exist but are not shown. "
+        "Progress is saved; call again to continue."
+    )
 
 
 def _resolve_sid(sid: str, session_id: str) -> str:
@@ -174,21 +188,16 @@ def read_session(sid: str = "", session_id: str = "", last_n: int = 20) -> str:
         last_n: Number of recent events to return (default 20).
     """
     session_id = _resolve_sid(sid, session_id)
-    events, info = _with_retry(lambda c: c.get_events_with_info(session_id))
+    events, info = _tail(
+        session_id, want=lambda e: e.get("type") in ("user", "assistant", "result"), n=last_n
+    )
 
     conv = [e for e in events if e["type"] in ("user", "assistant", "result")]
     recent = conv[-last_n:]
 
-    if info["complete"]:
-        header = f"Session has {len(events)} total events, showing last {len(recent)} conversation events:\n"
-    else:
-        newest = events[-1].get("created_at", "?") if events else "?"
-        header = (
-            f"WARNING: history is INCOMPLETE (reading stopped: {info['stopped']} after "
-            f"{info['pages']} pages, {len(events)} events). Newest event read is from {newest}; "
-            "later events exist but are not shown.\n"
-            f"Showing last {len(recent)} conversation events of the part that was read:\n"
-        )
+    header = f"Showing last {len(recent)} conversation events (newest event: {info['newest_event_at']}):\n"
+    if not info["complete"]:
+        header = f"WARNING: {_incomplete_note(info)}\n{header}"
     lines = [header]
     for ev in recent:
         ts = ev.get("created_at", "")
@@ -217,21 +226,24 @@ def get_session_events(
         sid: The session ID (with or without 'session_' prefix).
         session_id: Deprecated alias of sid.
         event_types: Comma-separated types to filter (e.g. 'user,assistant'). Empty for all.
-        last_n: Number of recent events to return (default 50).
+        last_n: Number of recent events to return (default 50). Only the recent end of the
+            session is searched (a few thousand events), not its whole history.
         subtypes: Comma-separated subtypes to filter (e.g. 'init'). Empty for all.
     """
     session_id = _resolve_sid(sid, session_id)
-    events, info = _with_retry(lambda c: c.get_events_with_info(session_id))
+    type_set = {t.strip() for t in event_types.split(",")} if event_types else None
+    subtype_set = {t.strip() for t in subtypes.split(",")} if subtypes else None
 
-    if event_types:
-        type_set = {t.strip() for t in event_types.split(",")}
-        events = [e for e in events if e["type"] in type_set]
-    if subtypes:
-        subtype_set = {t.strip() for t in subtypes.split(",")}
-        events = [e for e in events if e.get("subtype") in subtype_set]
+    def want(event: dict) -> bool:
+        return (type_set is None or event.get("type") in type_set) and (
+            subtype_set is None or event.get("subtype") in subtype_set
+        )
 
-    recent = events[-last_n:]
-    return json.dumps({"history": info, "matched": len(events), "events": recent}, indent=2, default=str)
+    events, info = _tail(session_id, want=want, n=last_n)
+    matching = [e for e in events if want(e)]
+    return json.dumps(
+        {"history": info, "searched_events": len(events), "events": matching[-last_n:]}, indent=2, default=str
+    )
 
 
 @mcp.tool()
@@ -305,9 +317,11 @@ def send_and_wait(
         poll_interval: Seconds between polls (default 1.5).
     """
     session_id = _resolve_sid(sid, session_id)
-    # Initial calls use retry; polling loop uses client directly
-    events_before = _with_retry(lambda c: c.get_events(session_id))
-    baseline = len(events_before)
+    tail, info = _tail(session_id, n=1)
+    if not info["complete"]:
+        return json.dumps({"status": "not_sent", "message": _incomplete_note(info)}, indent=2)
+    cursor = tail[-1].get("uuid", "") if tail else ""
+    seen = {cursor}
 
     _with_retry(lambda c: c.send_message(session_id, message))
     client = _get_client()
@@ -318,13 +332,12 @@ def send_and_wait(
 
     while time.time() < deadline:
         time.sleep(poll_interval)
-        events = client.get_events(session_id)
-
-        if len(events) <= baseline:
+        page = client.get_events_page(session_id, {"after_id": cursor} if cursor else None)
+        new_events = [e for e in page.get("data", []) if e.get("uuid") not in seen]
+        if not new_events:
             continue
-
-        new_events = events[baseline:]
-        baseline = len(events)
+        seen.update(e.get("uuid") for e in new_events)
+        cursor = new_events[-1].get("uuid") or cursor
 
         tool_requests: list[dict] = []
 
