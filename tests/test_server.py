@@ -31,6 +31,19 @@ class FakeClient:
         self.seen.append(session_id)
         return []
 
+    def get_events_with_info(self, session_id):
+        self.seen.append(session_id)
+        events = [
+            {"uuid": "1", "type": "system", "subtype": "init", "cwd": "/w/infra"},
+            {"uuid": "2", "type": "system", "subtype": "task_updated"},
+            {"uuid": "3", "type": "assistant"},
+        ]
+        return events, {"pages": 1, "complete": True, "stopped": "end", "count": 3}
+
+    def get_events_page(self, session_id, params=None):
+        self.params = params
+        return {"data": [{"uuid": "1", "type": "user", "created_at": "t1"}], "has_more": True, "last_id": "1"}
+
     def get_session(self, session_id):
         self.seen.append(session_id)
         return {"id": session_id}
@@ -98,3 +111,18 @@ def test_list_sessions_raw_applies_filter_and_limit(fake):
     out = json.loads(text(call("list_sessions", {"raw": True, "status_filter": "active", "limit": 1})))
     assert out["matched"] == 1
     assert [s["id"] for s in out["sessions"]] == [SID]
+
+
+def test_get_session_events_filters_by_subtype_and_reports_history(fake):
+    out = json.loads(
+        text(call("get_session_events", {"sid": SID, "event_types": "system", "subtypes": "init"}))
+    )
+    assert [e["uuid"] for e in out["events"]] == ["1"]
+    assert out["history"]["complete"] is True
+
+
+def test_probe_events_passes_params_and_hides_content(fake):
+    out = json.loads(text(call("probe_events", {"sid": SID, "params": "limit=5&after_id=abc"})))
+    assert fake.params == {"limit": "5", "after_id": "abc"}
+    assert out["envelope"] == {"has_more": True, "last_id": "1"}
+    assert out["first"] == {"uuid": "1", "type": "user", "subtype": None, "created_at": "t1"}

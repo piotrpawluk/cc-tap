@@ -8,6 +8,8 @@ import requests
 
 API_BASE_URL = "https://api.anthropic.com"
 CCR_BETA = "ccr-byoc-2025-07-29"
+EVENTS_PAGE_SIZE = 1000
+MAX_EVENT_PAGES = 50
 
 _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{8,128}$")
 
@@ -94,15 +96,54 @@ class CCRClient:
         resp.raise_for_status()
         return resp.json()
 
-    def get_events(self, session_id: str, limit: int = 1000) -> list[dict]:
-        """Get conversation history for a session."""
+    def get_events_page(self, session_id: str, params: dict | None = None) -> dict:
+        """Return one unprocessed page of the events endpoint."""
         resp = self.http.get(
             f"{API_BASE_URL}/v1/sessions/{self._sid(session_id)}/events",
-            params={"limit": limit},
+            params={"limit": EVENTS_PAGE_SIZE, **(params or {})},
             timeout=self.timeout,
         )
         resp.raise_for_status()
-        return resp.json().get("data", [])
+        return resp.json()
+
+    def get_events_with_info(
+        self, session_id: str, max_pages: int = MAX_EVENT_PAGES
+    ) -> tuple[list[dict], dict]:
+        """Get the whole history of a session, oldest first, following pagination.
+
+        The endpoint returns the oldest events first, so a long session needs several
+        pages before its recent tail is reached. The cursor parameter (`after_id`) is
+        an assumption about an undocumented API: if a page brings nothing new, the
+        cursor was ignored and reading stops with `complete` set to false.
+        """
+        events: list[dict] = []
+        seen: set[str] = set()
+        cursor = ""
+        pages = 0
+        complete = False
+        stopped = "max_pages"
+        while pages < max_pages:
+            page = self.get_events_page(session_id, {"after_id": cursor} if cursor else None)
+            pages += 1
+            fresh = [e for e in page.get("data", []) if e.get("uuid") not in seen]
+            if cursor and not fresh:
+                stopped = "cursor_ignored"
+                break
+            events.extend(fresh)
+            seen.update(e["uuid"] for e in fresh if e.get("uuid"))
+            if not page.get("has_more"):
+                complete = True
+                stopped = "end"
+                break
+            cursor = page.get("last_id") or ""
+            if not cursor:
+                stopped = "no_cursor"
+                break
+        return events, {"pages": pages, "complete": complete, "stopped": stopped, "count": len(events)}
+
+    def get_events(self, session_id: str) -> list[dict]:
+        """Get conversation history for a session."""
+        return self.get_events_with_info(session_id)[0]
 
     def send_presence(self, session_id: str) -> int:
         """Send client presence heartbeat. Returns seconds until next heartbeat."""

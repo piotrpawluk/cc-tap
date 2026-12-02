@@ -197,7 +197,9 @@ def read_session(sid: str = "", session_id: str = "", last_n: int = 20) -> str:
 
 
 @mcp.tool()
-def get_session_events(sid: str = "", session_id: str = "", event_types: str = "", last_n: int = 50) -> str:
+def get_session_events(
+    sid: str = "", session_id: str = "", event_types: str = "", last_n: int = 50, subtypes: str = ""
+) -> str:
     """Get raw events from a session, optionally filtered by type.
 
     Args:
@@ -205,16 +207,51 @@ def get_session_events(sid: str = "", session_id: str = "", event_types: str = "
         session_id: Deprecated alias of sid.
         event_types: Comma-separated types to filter (e.g. 'user,assistant'). Empty for all.
         last_n: Number of recent events to return (default 50).
+        subtypes: Comma-separated subtypes to filter (e.g. 'init'). Empty for all.
     """
     session_id = _resolve_sid(sid, session_id)
-    events = _with_retry(lambda c: c.get_events(session_id))
+    events, info = _with_retry(lambda c: c.get_events_with_info(session_id))
 
     if event_types:
         type_set = {t.strip() for t in event_types.split(",")}
         events = [e for e in events if e["type"] in type_set]
+    if subtypes:
+        subtype_set = {t.strip() for t in subtypes.split(",")}
+        events = [e for e in events if e.get("subtype") in subtype_set]
 
     recent = events[-last_n:]
-    return json.dumps(recent, indent=2, default=str)
+    return json.dumps({"history": info, "matched": len(events), "events": recent}, indent=2, default=str)
+
+
+@mcp.tool()
+def probe_events(sid: str, params: str = "") -> str:
+    """Diagnostic: fetch one page of a session's events with arbitrary query parameters.
+
+    Returns the page envelope and the position of its first and last event, without
+    event contents. Used to find out how the events endpoint paginates.
+
+    Args:
+        sid: The session ID (with or without 'session_' prefix).
+        params: Query parameters as 'key=value&key=value' (e.g. 'limit=5&after_id=...').
+    """
+    query = dict(pair.split("=", 1) for pair in params.split("&") if "=" in pair)
+    page = _with_retry(lambda c: c.get_events_page(sid, query))
+    data = page.get("data", [])
+
+    def position(event: dict) -> dict:
+        return {k: event.get(k) for k in ("uuid", "type", "subtype", "created_at")}
+
+    return json.dumps(
+        {
+            "sent_params": query,
+            "envelope": {k: v for k, v in page.items() if k != "data"},
+            "count": len(data),
+            "first": position(data[0]) if data else None,
+            "last": position(data[-1]) if data else None,
+        },
+        indent=2,
+        default=str,
+    )
 
 
 @mcp.tool()
