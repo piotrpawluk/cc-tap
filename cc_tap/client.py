@@ -68,10 +68,14 @@ class CCRClient:
     def _cse(self, session_id: str) -> str:
         return f"cse_{self._validate_id(session_id)}"
 
-    def list_sessions(self) -> list[CCRSession]:
-        """List all remote sessions."""
+    def list_sessions_raw(self) -> dict:
+        """Return the unprocessed response of the session list endpoint."""
         resp = self.http.get(f"{API_BASE_URL}/v1/sessions", timeout=self.timeout)
         resp.raise_for_status()
+        return resp.json()
+
+    def list_sessions(self) -> list[CCRSession]:
+        """List all remote sessions."""
         return [
             CCRSession(
                 id=s["id"],
@@ -81,7 +85,7 @@ class CCRClient:
                 created_at=s.get("created_at", ""),
                 updated_at=s.get("updated_at", ""),
             )
-            for s in resp.json().get("data", [])
+            for s in self.list_sessions_raw().get("data", [])
         ]
 
     def get_session(self, session_id: str) -> dict:

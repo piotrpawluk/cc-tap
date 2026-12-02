@@ -65,19 +65,49 @@ def _with_retry(fn):
         raise
 
 
+def _resolve_sid(sid: str, session_id: str) -> str:
+    """Return the session ID from either parameter name.
+
+    `sid` is the preferred name. `session_id` is kept for older callers, but some
+    transports drop an argument with that name before it reaches the server.
+    """
+    value = (sid or session_id or "").strip()
+    if not value:
+        msg = "Missing session ID: pass it as 'sid' (the 'session_id' argument did not arrive or was empty)."
+        raise ValueError(msg)
+    return value
+
+
+def _matches_status(status: str, status_filter: str) -> bool:
+    if status_filter == "active":
+        return status != "archived"
+    return not status_filter or status == status_filter
+
+
 @mcp.tool()
-def list_sessions(status_filter: str = "") -> str:
+def list_sessions(status_filter: str = "", raw: bool = False, limit: int = 10) -> str:
     """List all Claude Code sessions.
 
     Args:
         status_filter: Optional filter — 'active' (non-archived), 'running', 'idle', or '' for all.
+        raw: If true, return the unprocessed session objects from the API as JSON.
+        limit: With raw, the maximum number of session objects to return (default 10, 0 for all).
     """
-    sessions = _with_retry(lambda c: c.list_sessions())
+    if raw:
+        payload = _with_retry(lambda c: c.list_sessions_raw())
+        data = [
+            s for s in payload.get("data", []) if _matches_status(s.get("session_status", ""), status_filter)
+        ]
+        envelope = {k: v for k, v in payload.items() if k != "data"}
+        shown = data[:limit] if limit > 0 else data
+        return json.dumps(
+            {"matched": len(data), "returned": len(shown), "envelope": envelope, "sessions": shown},
+            indent=2,
+            default=str,
+        )
 
-    if status_filter == "active":
-        sessions = [s for s in sessions if s.status != "archived"]
-    elif status_filter:
-        sessions = [s for s in sessions if s.status == status_filter]
+    sessions = _with_retry(lambda c: c.list_sessions())
+    sessions = [s for s in sessions if _matches_status(s.status, status_filter)]
 
     lines = [f"Found {len(sessions)} session(s):\n"]
     for s in sessions[:30]:
@@ -88,24 +118,28 @@ def list_sessions(status_filter: str = "") -> str:
 
 
 @mcp.tool()
-def get_session_info(session_id: str) -> str:
+def get_session_info(sid: str = "", session_id: str = "") -> str:
     """Get details about a specific Claude Code session.
 
     Args:
-        session_id: The session ID (with or without 'session_' prefix).
+        sid: The session ID (with or without 'session_' prefix).
+        session_id: Deprecated alias of sid.
     """
+    session_id = _resolve_sid(sid, session_id)
     s = _with_retry(lambda c: c.get_session(session_id))
     return json.dumps(s, indent=2)
 
 
 @mcp.tool()
-def read_session(session_id: str, last_n: int = 20) -> str:
+def read_session(sid: str = "", session_id: str = "", last_n: int = 20) -> str:
     """Read recent conversation from a Claude Code session.
 
     Args:
-        session_id: The session ID.
+        sid: The session ID (with or without 'session_' prefix).
+        session_id: Deprecated alias of sid.
         last_n: Number of recent events to return (default 20).
     """
+    session_id = _resolve_sid(sid, session_id)
     events = _with_retry(lambda c: c.get_events(session_id))
 
     conv = [e for e in events if e["type"] in ("user", "assistant", "result")]
@@ -129,14 +163,16 @@ def read_session(session_id: str, last_n: int = 20) -> str:
 
 
 @mcp.tool()
-def get_session_events(session_id: str, event_types: str = "", last_n: int = 50) -> str:
+def get_session_events(sid: str = "", session_id: str = "", event_types: str = "", last_n: int = 50) -> str:
     """Get raw events from a session, optionally filtered by type.
 
     Args:
-        session_id: The session ID.
+        sid: The session ID (with or without 'session_' prefix).
+        session_id: Deprecated alias of sid.
         event_types: Comma-separated types to filter (e.g. 'user,assistant'). Empty for all.
         last_n: Number of recent events to return (default 50).
     """
+    session_id = _resolve_sid(sid, session_id)
     events = _with_retry(lambda c: c.get_events(session_id))
 
     if event_types:
@@ -148,30 +184,36 @@ def get_session_events(session_id: str, event_types: str = "", last_n: int = 50)
 
 
 @mcp.tool()
-def send_message(session_id: str, message: str) -> str:
+def send_message(message: str, sid: str = "", session_id: str = "") -> str:
     """Send a message to a Claude Code session.
 
     Args:
-        session_id: The session ID to send to.
+        sid: The session ID (with or without 'session_' prefix).
+        session_id: Deprecated alias of sid.
         message: The message text to send.
     """
+    session_id = _resolve_sid(sid, session_id)
     result = _with_retry(lambda c: c.send_message(session_id, message))
     return json.dumps(result, indent=2)
 
 
 @mcp.tool()
-def send_and_wait(session_id: str, message: str, timeout: int = 120, poll_interval: float = 1.5) -> str:
+def send_and_wait(
+    message: str, sid: str = "", session_id: str = "", timeout: int = 120, poll_interval: float = 1.5
+) -> str:
     """Send a message to a Claude Code session and wait for the full response.
 
     Polls until the session produces a result event (turn complete), then returns
     the assistant's response. Use this when you need the other session's answer.
 
     Args:
-        session_id: The session ID to send to.
+        sid: The session ID (with or without 'session_' prefix).
+        session_id: Deprecated alias of sid.
         message: The message text to send.
         timeout: Max seconds to wait for a response (default 120).
         poll_interval: Seconds between polls (default 1.5).
     """
+    session_id = _resolve_sid(sid, session_id)
     # Initial calls use retry; polling loop uses client directly
     events_before = _with_retry(lambda c: c.get_events(session_id))
     baseline = len(events_before)

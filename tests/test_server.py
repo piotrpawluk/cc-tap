@@ -1,0 +1,78 @@
+"""Tests for MCP tool argument handling."""
+
+import asyncio
+import json
+
+import pytest
+
+from cc_tap import server
+
+SID = "session_01KfYqc1hzxuRoQ3rp4b4aGm"
+RAW = {
+    "data": [
+        {"id": SID, "session_status": "idle", "session_context": {"cwd": "/w/infra"}},
+        {"id": "session_01KfYqc1hzxuRoQ3rp4b4aGn", "session_status": "archived"},
+    ],
+    "has_more": False,
+}
+
+
+class FakeClient:
+    def __init__(self):
+        self.seen = []
+
+    def get_events(self, session_id, limit=1000):
+        self.seen.append(session_id)
+        return []
+
+    def get_session(self, session_id):
+        self.seen.append(session_id)
+        return {"id": session_id}
+
+    def list_sessions_raw(self):
+        return RAW
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    client = FakeClient()
+    monkeypatch.setattr(server, "_get_client", lambda: client)
+    return client
+
+
+def call(name, args):
+    return asyncio.run(server.mcp.call_tool(name, args))
+
+
+def text(result):
+    content = result[0] if isinstance(result, tuple) else result
+    return content[0].text
+
+
+@pytest.mark.parametrize("param", ["sid", "session_id"])
+@pytest.mark.parametrize("tool", ["get_session_info", "read_session", "get_session_events"])
+def test_session_id_accepted_under_both_names(fake, tool, param):
+    call(tool, {param: SID})
+    assert fake.seen == [SID]
+
+
+def test_missing_session_id_names_sid_in_error(fake):
+    with pytest.raises(Exception, match="sid"):
+        call("read_session", {"last_n": 5})
+
+
+def test_no_tool_requires_session_id():
+    for tool in asyncio.run(server.mcp.list_tools()):
+        assert "session_id" not in tool.inputSchema.get("required", [])
+
+
+def test_list_sessions_raw_returns_unprocessed_objects(fake):
+    out = json.loads(text(call("list_sessions", {"raw": True})))
+    assert out["sessions"] == RAW["data"]
+    assert out["envelope"] == {"has_more": False}
+
+
+def test_list_sessions_raw_applies_filter_and_limit(fake):
+    out = json.loads(text(call("list_sessions", {"raw": True, "status_filter": "active", "limit": 1})))
+    assert out["matched"] == 1
+    assert [s["id"] for s in out["sessions"]] == [SID]
