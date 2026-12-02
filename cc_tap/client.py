@@ -8,6 +8,8 @@ import requests
 
 API_BASE_URL = "https://api.anthropic.com"
 CCR_BETA = "ccr-byoc-2025-07-29"
+EVENTS_PAGE_SIZE = 1000
+MAX_EVENT_PAGES = 50
 
 _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{8,128}$")
 
@@ -68,10 +70,14 @@ class CCRClient:
     def _cse(self, session_id: str) -> str:
         return f"cse_{self._validate_id(session_id)}"
 
-    def list_sessions(self) -> list[CCRSession]:
-        """List all remote sessions."""
+    def list_sessions_raw(self) -> dict:
+        """Return the unprocessed response of the session list endpoint."""
         resp = self.http.get(f"{API_BASE_URL}/v1/sessions", timeout=self.timeout)
         resp.raise_for_status()
+        return resp.json()
+
+    def list_sessions(self) -> list[CCRSession]:
+        """List all remote sessions."""
         return [
             CCRSession(
                 id=s["id"],
@@ -81,7 +87,7 @@ class CCRClient:
                 created_at=s.get("created_at", ""),
                 updated_at=s.get("updated_at", ""),
             )
-            for s in resp.json().get("data", [])
+            for s in self.list_sessions_raw().get("data", [])
         ]
 
     def get_session(self, session_id: str) -> dict:
@@ -90,15 +96,54 @@ class CCRClient:
         resp.raise_for_status()
         return resp.json()
 
-    def get_events(self, session_id: str, limit: int = 1000) -> list[dict]:
-        """Get conversation history for a session."""
+    def get_events_page(self, session_id: str, params: dict | None = None) -> dict:
+        """Return one unprocessed page of the events endpoint."""
         resp = self.http.get(
             f"{API_BASE_URL}/v1/sessions/{self._sid(session_id)}/events",
-            params={"limit": limit},
+            params={"limit": EVENTS_PAGE_SIZE, **(params or {})},
             timeout=self.timeout,
         )
         resp.raise_for_status()
-        return resp.json().get("data", [])
+        return resp.json()
+
+    def get_events_with_info(
+        self, session_id: str, max_pages: int = MAX_EVENT_PAGES
+    ) -> tuple[list[dict], dict]:
+        """Get the whole history of a session, oldest first, following pagination.
+
+        The endpoint returns the oldest events first, so a long session needs several
+        pages before its recent tail is reached. The cursor parameter (`after_id`) is
+        an assumption about an undocumented API: if a page brings nothing new, the
+        cursor was ignored and reading stops with `complete` set to false.
+        """
+        events: list[dict] = []
+        seen: set[str] = set()
+        cursor = ""
+        pages = 0
+        complete = False
+        stopped = "max_pages"
+        while pages < max_pages:
+            page = self.get_events_page(session_id, {"after_id": cursor} if cursor else None)
+            pages += 1
+            fresh = [e for e in page.get("data", []) if e.get("uuid") not in seen]
+            if cursor and not fresh:
+                stopped = "cursor_ignored"
+                break
+            events.extend(fresh)
+            seen.update(e["uuid"] for e in fresh if e.get("uuid"))
+            if not page.get("has_more"):
+                complete = True
+                stopped = "end"
+                break
+            cursor = page.get("last_id") or ""
+            if not cursor:
+                stopped = "no_cursor"
+                break
+        return events, {"pages": pages, "complete": complete, "stopped": stopped, "count": len(events)}
+
+    def get_events(self, session_id: str) -> list[dict]:
+        """Get conversation history for a session."""
+        return self.get_events_with_info(session_id)[0]
 
     def send_presence(self, session_id: str) -> int:
         """Send client presence heartbeat. Returns seconds until next heartbeat."""
@@ -110,23 +155,39 @@ class CCRClient:
         resp.raise_for_status()
         return resp.json().get("refresh_after_seconds", 20)
 
-    def send_message(self, session_id: str, message: str) -> dict:
-        """Send a user message to a session."""
-        sid = self._sid(session_id)
-        event = {
-            "type": "user",
-            "uuid": str(uuid.uuid4()),
-            "session_id": sid,
-            "parent_tool_use_id": None,
-            "message": {"role": "user", "content": message},
-        }
+    def _post_events(self, session_id: str, events: list[dict]) -> dict:
         resp = self.http.post(
-            f"{API_BASE_URL}/v1/sessions/{sid}/events",
-            json={"events": [event]},
+            f"{API_BASE_URL}/v1/sessions/{self._sid(session_id)}/events",
+            json={"events": events},
             timeout=30,
         )
         resp.raise_for_status()
         return resp.json()
+
+    def send_message(self, session_id: str, message: str, message_uuid: str | None = None) -> dict:
+        """Send a user message to a session."""
+        event = {
+            "type": "user",
+            "uuid": message_uuid or str(uuid.uuid4()),
+            "session_id": self._sid(session_id),
+            "parent_tool_use_id": None,
+            "message": {"role": "user", "content": message},
+        }
+        return self._post_events(session_id, [event])
+
+    def send_interrupt(self, session_id: str) -> dict:
+        """Ask a session to stop its current turn.
+
+        Posts the SDK's interrupt control request over HTTP. Whether the session runtime
+        picks it up from this channel is not confirmed; callers must check the status after.
+        """
+        event = {
+            "type": "control_request",
+            "request_id": str(uuid.uuid4()),
+            "session_id": self._sid(session_id),
+            "request": {"subtype": "interrupt"},
+        }
+        return self._post_events(session_id, [event])
 
 
 def extract_text(content) -> str:

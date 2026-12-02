@@ -58,12 +58,56 @@ Add to `claude_desktop_config.json`:
 
 | Tool | Description |
 |------|-------------|
-| `list_sessions` | List all CC sessions (optionally filter by status) |
-| `get_session_info` | Get details about a specific session |
-| `read_session` | Read recent conversation from a session |
-| `get_session_events` | Get raw events, optionally filtered by type |
-| `send_message` | Send a message to a CC session (fire and forget) |
-| `send_and_wait` | Send a message and wait for the full response |
+| `list_sessions` | Sessions as JSON objects: `sid`, `title`, `origin`, `status`, `cwd`, `branch`, `worktree`, `last_activity_at`, `pending`, `meta`. Filters: `status`, `cwd_prefix`, `jira_key`, `query`, `updated_after`, `origin`; paging with `limit` and `cursor` |
+| `board` | Compact overview, one row per session, grouped by Jira key |
+| `get_session` | One session object plus model, token usage and its local transcript |
+| `set_meta` | Set `jira_key`, `stage`, `mr_url` of a session (stored locally, audited) |
+| `read_session` | Conversation as JSON events (`event_id`, `role`, `text`, `ts`); `since_event_id` follows a session incrementally, `before` reaches older parts, `roles` selects user/assistant/tool/interrupted/error, `max_chars` bounds the size |
+| `send_message` | Send a message; with `wait` returns the reply, or `waiting_permission` / `waiting_question` with `pending`. Refuses a running session unless `queue` is set |
+| `wait_session` | Wait for the current turn to end without sending anything; reports denied requests and blocked tool calls |
+| `interrupt_session` | Ask a session to stop its current turn (experimental) |
+| `start_session` | Start a background Claude Code session with Remote Control in an allowed directory |
+| `get_session_events`, `list_sessions_raw`, `probe_events` | Diagnostics: raw events and raw API objects |
+
+The session ID parameter is `sid`. Recognisable secrets in results are masked as `***REDACTED***`;
+this is pattern matching, not a guarantee.
+
+Working directory and branch of a local session come from Claude Code's transcript in
+`~/.claude/projects`, because the session API does not report them. cc-tap keeps its own state
+(read positions, transcript links, meta, audit log) in `~/.cc-tap`, or in `CC_TAP_STATE_DIR`.
+
+Optional `~/.cc-tap/config.json`:
+
+```json
+{
+  "allowed_dirs": ["~/workspace/infra", "~/workspace/fb", "~/workspace/simple-rag"],
+  "max_running": 5,
+  "session_settings_file": "",
+  "allow_auto_mode": false,
+  "sender_tag": "[orchestrator]",
+  "claude_bin": "claude",
+  "start_with_remote_control": true
+}
+```
+
+`session_settings_file` is passed to every started session with `--settings`; use it for rules
+that must hold in orchestrated sessions.
+
+### Guard hook
+
+`cc_tap_guard` is a Claude Code `PreToolUse` hook for those sessions. Before each Bash call it
+denies production deploy jobs (`guard_production_jobs`), playing jobs or pipelines through the
+GitLab API, and merging; it asks the user before a `glab ci trigger`/`retry` that names no known
+job and before writes through the GitLab API; QA and staging jobs (`guard_allowed_jobs`) pass.
+Its decisions are written to the audit log. Generate the settings file with the hook wired in:
+
+```bash
+cc_tap_guard --print-settings > ~/.cc-tap/session-settings.json
+```
+
+The hook reads the text of a command; it cannot see what a script does. Treat it as a safety net
+and give sessions a GitLab token that cannot deploy to production. cc-tap has no tool to approve a permission request, to merge,
+or to archive or delete a session.
 
 ## How it works
 

@@ -1,0 +1,352 @@
+"""Tests for sending, waiting and starting sessions."""
+
+import json
+
+import pytest
+
+from cc_tap import control
+
+SID = "session_01A"
+
+
+def assistant(uuid, text, parent=None):
+    return {"uuid": uuid, "type": "assistant", "parent_tool_use_id": parent, "message": {"content": text}}
+
+
+def tool_request(uuid, request_id, tool="Bash", tool_input=None):
+    request = {
+        "subtype": "can_use_tool",
+        "tool_name": tool,
+        "input": tool_input or {"command": "helm upgrade x"},
+    }
+    return {"uuid": uuid, "type": "control_request", "request_id": request_id, "request": request}
+
+
+class Stream:
+    """Events endpoint that reveals one batch of new events per poll."""
+
+    def __init__(self, batches):
+        self.batches = list(batches)
+        self.cursors = []
+
+    def get_events_page(self, session_id, params=None):
+        self.cursors.append((params or {}).get("after_id", ""))
+        return {"data": self.batches.pop(0) if self.batches else [], "has_more": False}
+
+
+def wait(stream, timeout_s=100, grace_s=4):
+    ticks = iter(range(10_000))
+    return control.wait_for_reply(
+        stream, SID, "c0", timeout_s, grace_s=grace_s, sleep=lambda s: None, clock=lambda: next(ticks)
+    )
+
+
+def test_returns_the_reply_when_the_turn_ends():
+    stream = Stream([[assistant("1", "working")], [assistant("2", "done"), {"uuid": "3", "type": "result"}]])
+    assert wait(stream) == {"status": "idle", "response": "working\n\ndone", "tools_used": []}
+    assert stream.cursors == ["c0", "1"]
+
+
+def test_error_result_and_subagent_text():
+    stream = Stream(
+        [[assistant("1", "sub", parent="toolu_1"), {"uuid": "2", "type": "result", "is_error": True}]]
+    )
+    assert wait(stream) == {"status": "error", "response": "", "tools_used": []}
+
+
+def test_unanswered_tool_request_becomes_waiting_permission():
+    stream = Stream([[assistant("1", "about to deploy"), tool_request("2", "r1")]])
+    out = wait(stream)
+    assert out["status"] == "waiting_permission"
+    assert out["pending"] == {"kind": "permission", "text": "Bash: helm upgrade x", "request_id": "r1"}
+    assert out["response_so_far"] == "about to deploy"
+
+
+def test_automatically_answered_request_is_not_reported():
+    answered = {"uuid": "3", "type": "control_response", "response": {"request_id": "r1"}}
+    stream = Stream(
+        [[tool_request("2", "r1")], [answered], [assistant("4", "ok"), {"uuid": "5", "type": "result"}]]
+    )
+    assert wait(stream) == {"status": "idle", "response": "ok", "tools_used": []}
+
+
+def test_initialize_request_is_not_a_permission_request():
+    init = {"uuid": "1", "type": "control_request", "request_id": "i1", "request": {"subtype": "initialize"}}
+    assert control.unanswered_requests([init]) == []
+
+
+def test_question_is_reported_as_waiting_question():
+    ask = tool_request("1", "r2", "AskUserQuestion", {"questions": [{"question": "Deploy to QA now?"}]})
+    out = wait(Stream([[ask]]))
+    assert out["status"] == "waiting_question"
+    assert out["pending"]["text"] == "Deploy to QA now?"
+
+
+def test_times_out_while_still_running():
+    out = wait(Stream([[assistant("1", "thinking")]]), timeout_s=6)
+    assert out == {"status": "running", "timed_out": True, "response_so_far": "thinking", "tools_used": []}
+
+
+def test_long_reply_keeps_its_end():
+    stream = Stream([[assistant("1", "a" * 9000 + "END"), {"uuid": "2", "type": "result"}]])
+    response = wait(stream)["response"]
+    assert len(response) <= control.RESPONSE_MAX_CHARS
+    assert response.endswith("END")
+
+
+def test_allowed_directories(tmp_path):
+    infra = tmp_path / "infra"
+    (infra / "sub").mkdir(parents=True)
+    (tmp_path / "infra-secret").mkdir()
+    config = {"allowed_dirs": [str(infra)]}
+    assert control.resolve_allowed_dir(config, str(infra)) == str(infra.resolve())
+    assert control.resolve_allowed_dir(config, str(infra / "sub")) == str((infra / "sub").resolve())
+    assert control.resolve_allowed_dir(config, str(tmp_path / "infra-secret")) is None
+    assert control.resolve_allowed_dir(config, str(infra / ".." / "infra-secret")) is None
+
+
+def test_symlink_out_of_an_allowed_directory_is_refused(tmp_path):
+    infra = tmp_path / "infra"
+    infra.mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (infra / "link").symlink_to(tmp_path / "elsewhere")
+    assert control.resolve_allowed_dir({"allowed_dirs": [str(infra)]}, str(infra / "link")) is None
+
+
+def test_start_command():
+    config = {**control.DEFAULT_CONFIG, "session_settings_file": "/etc/deny.json"}
+    command = control.start_command(config, "analyse PC-866", "PC-866", "default")
+    assert command == [
+        "claude", "--bg", "--name", "PC-866", "--remote-control", "PC-866",
+        "--permission-mode", "default", "--settings", "/etc/deny.json", "--", "[orchestrator] analyse PC-866",
+    ]  # fmt: skip
+
+
+def test_prompt_cannot_inject_flags():
+    command = control.start_command(control.DEFAULT_CONFIG, "--dangerously-skip-permissions", "t", "default")
+    assert command[-2:] == ["--", "[orchestrator] --dangerously-skip-permissions"]
+
+
+def test_config_file_overrides_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("CC_TAP_STATE_DIR", str(tmp_path))
+    (tmp_path / "config.json").write_text(json.dumps({"max_running": 2, "unknown": 1}))
+    config = control.load_config()
+    assert config["max_running"] == 2
+    assert "unknown" not in config
+    assert config["allowed_dirs"] == control.DEFAULT_CONFIG["allowed_dirs"]
+
+
+def test_find_started_matches_title_and_time():
+    raws = [
+        {"id": "old", "environment_kind": "bridge", "title": "PC-1", "created_at": "2026-12-01T00:00:00Z"},
+        {"id": "new", "environment_kind": "bridge", "title": "PC-1", "created_at": "2026-12-02T12:00:05Z"},
+        {
+            "id": "cloud",
+            "environment_kind": "anthropic_cloud",
+            "title": "PC-1",
+            "created_at": "2026-12-02T12:00:06Z",
+        },
+    ]
+    started = control.model.epoch("2026-12-02T12:00:00Z")
+    assert control.find_started(raws, "PC-1", started)["id"] == "new"
+    assert control.find_started(raws, "PC-2", started) is None
+
+
+@pytest.mark.parametrize("mode", ["bypassPermissions", "dontAsk"])
+def test_dangerous_permission_modes_are_not_offered(mode):
+    assert mode not in control.permission_modes({"allow_auto_mode": True})
+
+
+def test_auto_mode_is_opt_in():
+    assert "auto" not in control.permission_modes(control.DEFAULT_CONFIG)
+    assert "auto" in control.permission_modes({"allow_auto_mode": True})
+
+
+def test_turn_has_ended_looks_at_the_newest_conversation_event():
+    done = [{"type": "assistant"}, {"type": "result"}, {"type": "control_request"}, {"type": "system"}]
+    assert control.turn_has_ended(done) is True
+    assert control.turn_has_ended([{"type": "result"}, {"type": "user"}]) is False
+    assert control.turn_has_ended([]) is False
+
+
+def test_aborted_result_is_interrupt_evidence():
+    aborted = {"type": "result", "subtype": "success", "terminal_reason": "aborted_streaming"}
+    assert control.interrupt_evidence([aborted]) is True
+
+
+def test_interrupt_evidence():
+    own = {"type": "control_request", "request": {"subtype": "interrupt"}}
+    marker = {
+        "type": "user",
+        "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]},
+    }
+    assert control.interrupt_evidence([own]) is False
+    assert control.interrupt_evidence([own, {"type": "result", "subtype": "success"}]) is False
+    assert control.interrupt_evidence([own, marker]) is True
+    assert control.interrupt_evidence([{"type": "result", "subtype": "error_interrupted"}]) is True
+
+
+def test_real_permission_request_shows_the_command_first():
+    event = {
+        "type": "control_request",
+        "request_id": "e8a4",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "description": "",
+            "input": {
+                "command": "touch /tmp/cc-tap-ask && ls -l /tmp/cc-tap-ask",
+                "description": "Create the empty marker file requested by the orchestrator",
+            },
+        },
+    }
+    text = control.describe_pending(event)["text"]
+    assert text.startswith("Bash: touch /tmp/cc-tap-ask && ls -l /tmp/cc-tap-ask — Create the empty marker")
+
+
+def test_denied_request_and_tools_are_reported_with_the_reply():
+    call_bash = {
+        "uuid": "1",
+        "type": "assistant",
+        "message": {"content": [{"type": "tool_use", "name": "Bash"}, {"type": "text", "text": "trying"}]},
+    }
+    denied = {
+        "uuid": "3",
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": "r1",
+            "response": {"behavior": "deny", "message": "Denied by user", "tool_name": "Bash"},
+        },
+    }
+    end = {"uuid": "5", "type": "result", "subtype": "success", "is_error": False}
+    stream = Stream([[call_bash, tool_request("2", "r1")], [denied], [assistant("4", "not done"), end]])
+    assert wait(stream) == {
+        "status": "idle",
+        "response": "trying\n\nnot done",
+        "tools_used": ["Bash"],
+        "permission_denied": [{"text": "Bash: helm upgrade x", "message": "Denied by user"}],
+    }
+
+
+def tool_use(uuid, tool_id, command):
+    block = {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": command}}
+    return {"uuid": uuid, "type": "assistant", "message": {"content": [block]}}
+
+
+def tool_result(uuid, tool_id, text):
+    block = {"type": "tool_result", "tool_use_id": tool_id, "is_error": True, "content": text}
+    return {"uuid": uuid, "type": "user", "message": {"content": [block]}}
+
+
+def test_call_stopped_by_a_deny_rule_is_reported_as_blocked():
+    events = [
+        tool_use("1", "t1", "echo prod_aoa_deploy"),
+        tool_result("2", "t1", "Permission to use Bash with command echo prod_aoa_deploy has been denied."),
+        tool_use("3", "t2", "ls"),
+        tool_result("4", "t2", "README.md"),
+        assistant("5", "blocked"),
+        {"uuid": "6", "type": "result"},
+    ]
+    out = wait(Stream([events]))
+    assert out["status"] == "idle"
+    assert out["tools_blocked"] == [
+        {
+            "text": "Bash: echo prod_aoa_deploy",
+            "message": "Permission to use Bash with command echo prod_aoa_deploy has been denied.",
+        }
+    ]
+
+
+def test_waiting_through_a_permission_request_until_the_turn_ends():
+    denied = {
+        "uuid": "3",
+        "type": "control_response",
+        "response": {"request_id": "r1", "response": {"behavior": "deny"}},
+    }
+    stream = Stream(
+        [[], [], [], [], [], [denied, assistant("4", "skipped"), {"uuid": "5", "type": "result"}]]
+    )
+    ticks = iter(range(10_000))
+    out = control.wait_for_reply(
+        stream,
+        SID,
+        "c0",
+        100,
+        sleep=lambda s: None,
+        clock=lambda: next(ticks),
+        initial_events=[tool_request("2", "r1")],
+        stop_on_pending=False,
+    )
+    assert out["status"] == "idle"
+    assert out["permission_denied"] == [{"text": "Bash: helm upgrade x", "message": ""}]
+
+
+def test_timeout_while_a_request_is_waiting_says_so():
+    ticks = iter(range(10_000))
+    out = control.wait_for_reply(
+        Stream([]),
+        SID,
+        "c0",
+        5,
+        sleep=lambda s: None,
+        clock=lambda: next(ticks),
+        initial_events=[tool_request("2", "r1")],
+        stop_on_pending=False,
+    )
+    assert out["status"] == "waiting_permission"
+    assert out["timed_out"] is True
+    assert out["pending"]["request_id"] == "r1"
+
+
+def test_turn_that_already_ended_returns_at_once():
+    stream = Stream([])
+    out = wait_initial(stream, [assistant("1", "done"), {"uuid": "2", "type": "result"}])
+    assert out["status"] == "idle"
+    assert out["response"] == "done"
+    assert stream.cursors == []
+
+
+def wait_initial(stream, initial):
+    ticks = iter(range(10_000))
+    return control.wait_for_reply(
+        stream, SID, "c0", 100, sleep=lambda s: None, clock=lambda: next(ticks), initial_events=initial
+    )
+
+
+def test_current_turn_starts_after_the_newest_typed_message():
+    typed = {"type": "user", "message": {"content": "go"}}
+    events = [typed, assistant("1", "a"), typed, tool_use("2", "t", "ls"), tool_result("3", "t", "ok")]
+    assert [e.get("uuid") for e in control.current_turn(events)] == ["2", "3"]
+
+
+def test_call_stopped_by_the_guard_hook_is_reported_as_blocked():
+    reason = (
+        "Blocked by cc-tap: prod_aoa_deploy is a production deploy, and only Peter deploys to production."
+    )
+    events = [tool_use("1", "t1", "glab ci trigger prod_aoa_deploy"), tool_result("2", "t1", reason)]
+    assert control.blocked_tools(events) == [
+        {"text": "Bash: glab ci trigger prod_aoa_deploy", "message": reason}
+    ]
+
+
+def test_call_refused_by_the_user_is_not_listed_as_blocked_by_policy():
+    refusal = "The user doesn't want to proceed with this tool use. The tool use was rejected."
+    answer = {"behavior": "deny", "message": "Denied by user", "toolUseID": "t1"}
+    events = [
+        tool_use("1", "t1", "glab ci trigger 4711"),
+        tool_request("2", "r1", tool_input={"command": "glab ci trigger 4711"}),
+        {"uuid": "3", "type": "control_response", "response": {"request_id": "r1", "response": answer}},
+        tool_result("4", "t1", refusal),
+    ]
+    assert control.blocked_tools(events) == []
+    assert control.denials(events) == [{"text": "Bash: glab ci trigger 4711", "message": "Denied by user"}]
+
+
+def test_blocked_message_drops_the_hook_prefix_and_ends_on_a_word():
+    reason = "PreToolUse:Bash hook error: Blocked by cc-tap: " + "word " * 100
+    events = [tool_use("1", "t1", "echo prod_aoa_deploy"), tool_result("2", "t1", reason)]
+    message = control.blocked_tools(events)[0]["message"]
+    assert message.startswith("Blocked by cc-tap: word")
+    assert message.endswith("word …")
+    assert len(message) <= 302

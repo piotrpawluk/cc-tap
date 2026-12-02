@@ -1,0 +1,381 @@
+"""Actions that change a session: sending a message and waiting for the reply, starting a session."""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Callable
+
+from cc_tap import model
+from cc_tap.tail import state_path
+
+DEFAULT_CONFIG = {
+    # start_session accepts these directories and anything below them.
+    "allowed_dirs": ["~/workspace/infra", "~/workspace/fb", "~/workspace/simple-rag"],
+    # Most sessions started by the orchestrator that may be running at once.
+    "max_running": 5,
+    "claude_bin": "claude",
+    # Optional settings file (e.g. deny rules) passed to every started session with --settings.
+    "session_settings_file": "",
+    # 'auto' lets a classifier approve actions using the user's own allow rules, which may be
+    # broad; start_session offers it only if this is set.
+    "allow_auto_mode": False,
+    # Put in front of every message and prompt sent by cc-tap, so it is not mistaken for the user's.
+    "sender_tag": "[orchestrator]",
+    # Jobs the guard hook never lets a session run, and jobs it lets through without asking.
+    "guard_production_jobs": ["prod_aoa_deploy"],
+    "guard_allowed_jobs": ["qa_aoa_deploy", "stg_aoa_deploy"],
+    # Pass --remote-control to started sessions; without Remote Control cc-tap cannot see them.
+    "start_with_remote_control": True,
+}
+# bypassPermissions and dontAsk are deliberately not offered.
+PERMISSION_MODES = ("default", "acceptEdits", "plan")
+
+
+def permission_modes(config: dict) -> tuple[str, ...]:
+    return (*PERMISSION_MODES, "auto") if config.get("allow_auto_mode") else PERMISSION_MODES
+
+
+def turn_has_ended(events: list[dict]) -> bool:
+    """Whether the newest conversation event is the end of a turn.
+
+    The session list keeps reporting 'running' for a few seconds after a turn ends.
+    """
+    for event in reversed(events):
+        if event.get("type") in ("user", "assistant", "result"):
+            return event.get("type") == "result"
+    return False
+
+
+RESPONSE_MAX_CHARS = 8000
+STARTED_BY = "orchestrator"
+
+
+def load_config() -> dict:
+    """Defaults overridden by ~/.cc-tap/config.json (or CC_TAP_STATE_DIR/config.json)."""
+    config = dict(DEFAULT_CONFIG)
+    try:
+        stored = json.loads(state_path("config.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        stored = {}
+    if isinstance(stored, dict):
+        config.update({k: v for k, v in stored.items() if k in DEFAULT_CONFIG})
+    return config
+
+
+def digest(text: str) -> str:
+    """A fingerprint of a message for the audit log, without its content."""
+    return f"sha256:{hashlib.sha256(text.encode()).hexdigest()[:16]} chars={len(text)}"
+
+
+def tagged(config: dict, text: str) -> str:
+    tag = str(config.get("sender_tag") or "").strip()
+    return f"{tag} {text}" if tag else text
+
+
+def resolve_allowed_dir(config: dict, cwd: str) -> str | None:
+    """The real path of cwd if it is an allowed directory or below one, else None."""
+    path = os.path.realpath(os.path.expanduser(cwd))
+    for allowed in config["allowed_dirs"]:
+        root = os.path.realpath(os.path.expanduser(allowed))
+        if path == root or path.startswith(root.rstrip("/") + "/"):
+            return path
+    return None
+
+
+def _request_id(event: dict) -> str:
+    return event.get("request_id") or (event.get("response") or {}).get("request_id") or ""
+
+
+def unanswered_requests(events: list[dict]) -> list[dict]:
+    """Requests to use a tool that have had no response or cancellation yet, oldest first."""
+    waiting: dict[str, dict] = {}
+    for event in events:
+        kind = event.get("type")
+        if kind == "control_request" and (event.get("request") or {}).get("subtype") == "can_use_tool":
+            waiting[_request_id(event)] = event
+        elif kind in ("control_response", "control_cancel_request"):
+            waiting.pop(_request_id(event), None)
+        elif kind == "result":
+            waiting.clear()
+    return list(waiting.values())
+
+
+def describe_pending(event: dict) -> dict:
+    request = event.get("request") or {}
+    return model.describe_action(
+        request.get("tool_name") or request.get("display_name") or "",
+        request.get("input"),
+        request.get("description") or "",
+        _request_id(event),
+    )
+
+
+def _assistant_text(event: dict) -> str:
+    if event.get("type") != "assistant" or event.get("parent_tool_use_id"):
+        return ""  # text of a subagent is not the session's answer
+    content = (event.get("message") or {}).get("content", [])
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+
+
+def _tools_used(event: dict) -> list[str]:
+    if event.get("type") != "assistant" or event.get("parent_tool_use_id"):
+        return []
+    content = (event.get("message") or {}).get("content", [])
+    if not isinstance(content, list):
+        return []
+    return [str(b.get("name")) for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
+
+
+def denials(events: list[dict]) -> list[dict]:
+    """Permission requests the user answered with 'deny', as {text, message}."""
+    requests_by_id = {
+        _request_id(e): e
+        for e in events
+        if e.get("type") == "control_request" and (e.get("request") or {}).get("subtype") == "can_use_tool"
+    }
+    out = []
+    for event in events:
+        if event.get("type") != "control_response":
+            continue
+        answer = (event.get("response") or {}).get("response")
+        if isinstance(answer, dict) and answer.get("behavior") == "deny":
+            asked = requests_by_id.get(_request_id(event))
+            text = describe_pending(asked)["text"] if asked else str(answer.get("tool_name") or "?")
+            out.append({"text": text, "message": str(answer.get("message") or "")})
+    return out
+
+
+def _outcome(events: list[dict], tools: list[str]) -> dict:
+    """What happened during the turn besides the text: tools called and requests denied.
+
+    A session can also decline on its own (for instance, to repeat something the user just
+    denied). That shows only in its reply; an empty tools_used is the hint to read it closely.
+    """
+    out: dict = {"tools_used": list(dict.fromkeys(tools))}
+    blocked = blocked_tools(events)
+    if blocked:
+        out["tools_blocked"] = blocked
+    denied = denials(events)
+    if denied:
+        out["permission_denied"] = denied
+    return out
+
+
+_DENIED_RESULT_RE = re.compile(r"(?i)permission\b.{0,80}\bdenied|\bdenied by\b|\bblocked by\b|was blocked")
+
+
+def tool_outcomes(events: list[dict]) -> dict[str, str]:
+    """How each tool call ended, by tool_use id: ok, error, blocked (rule or hook) or denied (user)."""
+    refused_by_user = set()
+    for event in events:
+        if event.get("type") == "control_response":
+            answer = (event.get("response") or {}).get("response")
+            if isinstance(answer, dict) and answer.get("behavior") == "deny":
+                refused_by_user.add(str(answer.get("toolUseID") or answer.get("tool_use_id") or ""))
+    outcomes: dict[str, str] = {}
+    for event in events:
+        content = (event.get("message") or {}).get("content", [])
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            inner = block.get("content", "")
+            text = inner if isinstance(inner, str) else json.dumps(inner, default=str, ensure_ascii=False)
+            tool_id = str(block.get("tool_use_id"))
+            if tool_id in refused_by_user or "user doesn't want to proceed" in text:
+                outcomes[tool_id] = "denied"
+            elif _DENIED_RESULT_RE.search(text):
+                outcomes[tool_id] = "blocked"
+            else:
+                outcomes[tool_id] = "error" if block.get("is_error") else "ok"
+    return outcomes
+
+
+def _short(text: str, limit: int = 300) -> str:
+    """Text cut at a word boundary, without the prefix Claude Code puts before a hook's reason."""
+    text = re.sub(r"^PreToolUse:\w+ hook error:\s*", "", text.strip())
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0] + " …"
+
+
+def blocked_tools(events: list[dict]) -> list[dict]:
+    """Tool calls stopped by a permission rule or a hook, as {text, message}.
+
+    Found in the tool results the session received, because a rule or hook raises no
+    permission request. Calls the user refused are not listed here: they are in
+    `permission_denied`, so a policy block and the user's own decision stay apart.
+    """
+    refused_by_user = set()
+    for event in events:
+        if event.get("type") == "control_response":
+            answer = (event.get("response") or {}).get("response")
+            if isinstance(answer, dict) and answer.get("behavior") == "deny":
+                refused_by_user.add(str(answer.get("toolUseID") or answer.get("tool_use_id") or ""))
+    calls: dict[str, dict] = {}
+    out = []
+    for event in events:
+        content = (event.get("message") or {}).get("content", [])
+        if not isinstance(content, list) or event.get("parent_tool_use_id"):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                calls[str(block.get("id"))] = block
+            elif block.get("type") == "tool_result":
+                inner = block.get("content", "")
+                text = inner if isinstance(inner, str) else json.dumps(inner, default=str, ensure_ascii=False)
+                tool_id = str(block.get("tool_use_id"))
+                by_user = tool_id in refused_by_user or "user doesn't want to proceed" in text
+                if _DENIED_RESULT_RE.search(text) and not by_user:
+                    call = calls.get(tool_id, {})
+                    described = model.describe_action(str(call.get("name") or "?"), call.get("input"))
+                    out.append({"text": described["text"], "message": _short(text)})
+    return out
+
+
+def _joined(texts: list[str]) -> str:
+    text = "\n\n".join(t for t in texts if t.strip())
+    return text if len(text) <= RESPONSE_MAX_CHARS else "… " + text[-(RESPONSE_MAX_CHARS - 2) :]
+
+
+def wait_for_reply(
+    client,
+    session_id: str,
+    cursor: str,
+    timeout_s: float,
+    poll_s: float = 1.5,
+    grace_s: float = 4.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    initial_events: list[dict] | None = None,
+    stop_on_pending: bool = True,
+) -> dict:
+    """Follow a session from `cursor` until its turn ends, it waits for the user, or time runs out.
+
+    A tool request counts as waiting only after it has stayed unanswered for `grace_s`:
+    requests allowed automatically are answered within moments. `initial_events` are events
+    of the current turn that were already read; with `stop_on_pending` false a request
+    waiting for the user does not end the wait.
+    """
+    deadline = clock() + timeout_s
+    seen = {cursor}
+    events: list[dict] = []
+    texts: list[str] = []
+    tools: list[str] = []
+
+    def take(event: dict) -> dict | None:
+        events.append(event)
+        text = _assistant_text(event)
+        if text:
+            texts.append(text)
+        tools.extend(_tools_used(event))
+        if event.get("type") == "result":
+            status = "error" if event.get("is_error") else "idle"
+            return {"status": status, "response": _joined(texts), **_outcome(events, tools)}
+        return None
+
+    for event in initial_events or []:
+        done = take(event)
+        if done:
+            return done
+    waiting_since: float | None = None
+    while clock() < deadline:
+        sleep(poll_s)
+        more = True
+        while more:
+            page = client.get_events_page(session_id, {"after_id": cursor} if cursor else None)
+            fresh = [e for e in page.get("data", []) if e.get("uuid") not in seen]
+            more = bool(page.get("has_more")) and bool(fresh)
+            for event in fresh:
+                seen.add(event.get("uuid"))
+                cursor = event.get("uuid") or cursor
+                done = take(event)
+                if done:
+                    return done
+        waiting = unanswered_requests(events) if stop_on_pending else []
+        if not waiting:
+            waiting_since = None
+        elif waiting_since is None:
+            waiting_since = clock()
+        elif clock() - waiting_since >= grace_s:
+            pending = describe_pending(waiting[0])
+            return {
+                "status": f"waiting_{pending['kind']}",
+                "pending": pending,
+                "response_so_far": _joined(texts),
+                **_outcome(events, tools),
+            }
+    out = {
+        "status": "running",
+        "timed_out": True,
+        "response_so_far": _joined(texts),
+        **_outcome(events, tools),
+    }
+    still_waiting = unanswered_requests(events)
+    if still_waiting:
+        pending = describe_pending(still_waiting[0])
+        out.update({"status": f"waiting_{pending['kind']}", "pending": pending})
+    return out
+
+
+def current_turn(events: list[dict]) -> list[dict]:
+    """The events after the newest message a person or the orchestrator typed."""
+    for index in range(len(events) - 1, -1, -1):
+        event = events[index]
+        content = (event.get("message") or {}).get("content", "")
+        typed = isinstance(content, str) or any(
+            isinstance(b, dict) and b.get("type") == "text" for b in content
+        )
+        if event.get("type") == "user" and typed:
+            return events[index + 1 :]
+    return events
+
+
+def start_command(config: dict, prompt: str, title: str, permission_mode: str) -> list[str]:
+    """The command that starts a background Claude Code session with Remote Control."""
+    command = [config["claude_bin"], "--bg", "--name", title]
+    if config.get("start_with_remote_control"):
+        command += ["--remote-control", title]
+    command += ["--permission-mode", permission_mode]
+    settings = os.path.expanduser(str(config.get("session_settings_file") or ""))
+    if settings:
+        command += ["--settings", settings]
+    return [*command, "--", tagged(config, prompt)]
+
+
+def launch(command: list[str], cwd: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        command, cwd=cwd, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL, check=False
+    )
+
+
+def interrupt_evidence(events: list[dict]) -> bool:
+    """Whether events that followed an interrupt request show a turn being cut short."""
+    for event in events:
+        if event.get("type") == "control_request":
+            continue  # the interrupt request itself
+        if event.get("type") == "result":
+            reason = f"{event.get('subtype', '')} {event.get('terminal_reason', '')}".lower()
+            if "interrupt" in reason or "abort" in reason:
+                return True
+        if "[Request interrupted" in json.dumps(event.get("message", ""), default=str):
+            return True
+    return False
+
+
+def find_started(raws: list[dict], title: str, started_at: float) -> dict | None:
+    """The local API session with this title created since the launch, newest first."""
+    matches = [
+        r
+        for r in raws
+        if model.origin(r) == "local"
+        and (r.get("title") or "") == title
+        and model.epoch(r.get("created_at", "")) >= started_at - 10
+    ]
+    return max(matches, key=lambda r: r.get("created_at", ""), default=None)

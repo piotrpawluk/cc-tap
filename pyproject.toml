@@ -21,12 +21,13 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
-    "mcp>=1.0",
+    "mcp>=1.0,<2",
     "requests>=2.31",
 ]
 
 [project.scripts]
 cc_tap = "cc_tap.server:main"
+cc_tap_guard = "cc_tap.guard:main"
 
 [project.urls]
 Homepage = "https://github.com/es617/cc-tap"
