@@ -1,0 +1,159 @@
+"""Tests for sending, waiting and starting sessions."""
+
+import json
+
+import pytest
+
+from cc_tap import control
+
+SID = "session_01A"
+
+
+def assistant(uuid, text, parent=None):
+    return {"uuid": uuid, "type": "assistant", "parent_tool_use_id": parent, "message": {"content": text}}
+
+
+def tool_request(uuid, request_id, tool="Bash", tool_input=None):
+    request = {
+        "subtype": "can_use_tool",
+        "tool_name": tool,
+        "input": tool_input or {"command": "helm upgrade x"},
+    }
+    return {"uuid": uuid, "type": "control_request", "request_id": request_id, "request": request}
+
+
+class Stream:
+    """Events endpoint that reveals one batch of new events per poll."""
+
+    def __init__(self, batches):
+        self.batches = list(batches)
+        self.cursors = []
+
+    def get_events_page(self, session_id, params=None):
+        self.cursors.append((params or {}).get("after_id", ""))
+        return {"data": self.batches.pop(0) if self.batches else [], "has_more": False}
+
+
+def wait(stream, timeout_s=100, grace_s=4):
+    ticks = iter(range(10_000))
+    return control.wait_for_reply(
+        stream, SID, "c0", timeout_s, grace_s=grace_s, sleep=lambda s: None, clock=lambda: next(ticks)
+    )
+
+
+def test_returns_the_reply_when_the_turn_ends():
+    stream = Stream([[assistant("1", "working")], [assistant("2", "done"), {"uuid": "3", "type": "result"}]])
+    assert wait(stream) == {"status": "idle", "response": "working\n\ndone"}
+    assert stream.cursors == ["c0", "1"]
+
+
+def test_error_result_and_subagent_text():
+    stream = Stream(
+        [[assistant("1", "sub", parent="toolu_1"), {"uuid": "2", "type": "result", "is_error": True}]]
+    )
+    assert wait(stream) == {"status": "error", "response": ""}
+
+
+def test_unanswered_tool_request_becomes_waiting_permission():
+    stream = Stream([[assistant("1", "about to deploy"), tool_request("2", "r1")]])
+    out = wait(stream)
+    assert out["status"] == "waiting_permission"
+    assert out["pending"] == {"kind": "permission", "text": "Bash: helm upgrade x", "request_id": "r1"}
+    assert out["response_so_far"] == "about to deploy"
+
+
+def test_automatically_answered_request_is_not_reported():
+    answered = {"uuid": "3", "type": "control_response", "response": {"request_id": "r1"}}
+    stream = Stream(
+        [[tool_request("2", "r1")], [answered], [assistant("4", "ok"), {"uuid": "5", "type": "result"}]]
+    )
+    assert wait(stream) == {"status": "idle", "response": "ok"}
+
+
+def test_initialize_request_is_not_a_permission_request():
+    init = {"uuid": "1", "type": "control_request", "request_id": "i1", "request": {"subtype": "initialize"}}
+    assert control.unanswered_requests([init]) == []
+
+
+def test_question_is_reported_as_waiting_question():
+    ask = tool_request("1", "r2", "AskUserQuestion", {"questions": [{"question": "Deploy to QA now?"}]})
+    out = wait(Stream([[ask]]))
+    assert out["status"] == "waiting_question"
+    assert out["pending"]["text"] == "Deploy to QA now?"
+
+
+def test_times_out_while_still_running():
+    out = wait(Stream([[assistant("1", "thinking")]]), timeout_s=6)
+    assert out == {"status": "running", "timed_out": True, "response_so_far": "thinking"}
+
+
+def test_long_reply_keeps_its_end():
+    stream = Stream([[assistant("1", "a" * 9000 + "END"), {"uuid": "2", "type": "result"}]])
+    response = wait(stream)["response"]
+    assert len(response) <= control.RESPONSE_MAX_CHARS
+    assert response.endswith("END")
+
+
+def test_allowed_directories(tmp_path):
+    infra = tmp_path / "infra"
+    (infra / "sub").mkdir(parents=True)
+    (tmp_path / "infra-secret").mkdir()
+    config = {"allowed_dirs": [str(infra)]}
+    assert control.resolve_allowed_dir(config, str(infra)) == str(infra.resolve())
+    assert control.resolve_allowed_dir(config, str(infra / "sub")) == str((infra / "sub").resolve())
+    assert control.resolve_allowed_dir(config, str(tmp_path / "infra-secret")) is None
+    assert control.resolve_allowed_dir(config, str(infra / ".." / "infra-secret")) is None
+
+
+def test_symlink_out_of_an_allowed_directory_is_refused(tmp_path):
+    infra = tmp_path / "infra"
+    infra.mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (infra / "link").symlink_to(tmp_path / "elsewhere")
+    assert control.resolve_allowed_dir({"allowed_dirs": [str(infra)]}, str(infra / "link")) is None
+
+
+def test_start_command():
+    config = {**control.DEFAULT_CONFIG, "session_settings_file": "/etc/deny.json"}
+    command = control.start_command(config, "analyse PC-866", "PC-866", "uuid-1", "default")
+    assert command == [
+        "claude", "--bg", "--name", "PC-866", "--session-id", "uuid-1", "--remote-control", "PC-866",
+        "--permission-mode", "default", "--settings", "/etc/deny.json", "--", "[orchestrator] analyse PC-866",
+    ]  # fmt: skip
+
+
+def test_prompt_cannot_inject_flags():
+    command = control.start_command(
+        control.DEFAULT_CONFIG, "--dangerously-skip-permissions", "t", "u", "default"
+    )
+    assert command[-2:] == ["--", "[orchestrator] --dangerously-skip-permissions"]
+
+
+def test_config_file_overrides_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("CC_TAP_STATE_DIR", str(tmp_path))
+    (tmp_path / "config.json").write_text(json.dumps({"max_running": 2, "unknown": 1}))
+    config = control.load_config()
+    assert config["max_running"] == 2
+    assert "unknown" not in config
+    assert config["allowed_dirs"] == control.DEFAULT_CONFIG["allowed_dirs"]
+
+
+def test_find_started_matches_title_and_time():
+    raws = [
+        {"id": "old", "environment_kind": "bridge", "title": "PC-1", "created_at": "2026-12-01T00:00:00Z"},
+        {"id": "new", "environment_kind": "bridge", "title": "PC-1", "created_at": "2026-12-02T12:00:05Z"},
+        {
+            "id": "cloud",
+            "environment_kind": "anthropic_cloud",
+            "title": "PC-1",
+            "created_at": "2026-12-02T12:00:06Z",
+        },
+    ]
+    started = control.model.epoch("2026-12-02T12:00:00Z")
+    assert control.find_started(raws, "PC-1", started)["id"] == "new"
+    assert control.find_started(raws, "PC-2", started) is None
+
+
+@pytest.mark.parametrize("mode", ["bypassPermissions", "dontAsk"])
+def test_dangerous_permission_modes_are_not_offered(mode):
+    assert mode not in control.PERMISSION_MODES

@@ -63,8 +63,9 @@ Add to `claude_desktop_config.json`:
 | `get_session` | One session object plus model, token usage and its local transcript |
 | `set_meta` | Set `jira_key`, `stage`, `mr_url` of a session (stored locally, audited) |
 | `read_session` | Recent conversation; `before` (event ID or ISO time) reaches older parts, `max_chars` bounds the size |
-| `send_message` | Send a message to a CC session (fire and forget) |
-| `send_and_wait` | Send a message and wait for the full response |
+| `send_message` | Send a message; with `wait` returns the reply, or `waiting_permission` / `waiting_question` with `pending`. Refuses a running session unless `queue` is set |
+| `interrupt_session` | Ask a session to stop its current turn (experimental) |
+| `start_session` | Start a background Claude Code session with Remote Control in an allowed directory |
 | `get_session_events`, `list_sessions_raw`, `probe_events` | Diagnostics: raw events and raw API objects |
 
 The session ID parameter is `sid`. Recognisable secrets in results are masked as `***REDACTED***`;
@@ -73,6 +74,23 @@ this is pattern matching, not a guarantee.
 Working directory and branch of a local session come from Claude Code's transcript in
 `~/.claude/projects`, because the session API does not report them. cc-tap keeps its own state
 (read positions, transcript links, meta, audit log) in `~/.cc-tap`, or in `CC_TAP_STATE_DIR`.
+
+Optional `~/.cc-tap/config.json`:
+
+```json
+{
+  "allowed_dirs": ["~/workspace/infra", "~/workspace/fb", "~/workspace/simple-rag"],
+  "max_running": 5,
+  "session_settings_file": "",
+  "sender_tag": "[orchestrator]",
+  "claude_bin": "claude",
+  "start_with_remote_control": true
+}
+```
+
+`session_settings_file` is passed to every started session with `--settings`; use it for deny rules
+that must hold in orchestrated sessions. cc-tap has no tool to approve a permission request, to merge,
+or to archive or delete a session.
 
 ## How it works
 

@@ -155,23 +155,39 @@ class CCRClient:
         resp.raise_for_status()
         return resp.json().get("refresh_after_seconds", 20)
 
-    def send_message(self, session_id: str, message: str) -> dict:
-        """Send a user message to a session."""
-        sid = self._sid(session_id)
-        event = {
-            "type": "user",
-            "uuid": str(uuid.uuid4()),
-            "session_id": sid,
-            "parent_tool_use_id": None,
-            "message": {"role": "user", "content": message},
-        }
+    def _post_events(self, session_id: str, events: list[dict]) -> dict:
         resp = self.http.post(
-            f"{API_BASE_URL}/v1/sessions/{sid}/events",
-            json={"events": [event]},
+            f"{API_BASE_URL}/v1/sessions/{self._sid(session_id)}/events",
+            json={"events": events},
             timeout=30,
         )
         resp.raise_for_status()
         return resp.json()
+
+    def send_message(self, session_id: str, message: str, message_uuid: str | None = None) -> dict:
+        """Send a user message to a session."""
+        event = {
+            "type": "user",
+            "uuid": message_uuid or str(uuid.uuid4()),
+            "session_id": self._sid(session_id),
+            "parent_tool_use_id": None,
+            "message": {"role": "user", "content": message},
+        }
+        return self._post_events(session_id, [event])
+
+    def send_interrupt(self, session_id: str) -> dict:
+        """Ask a session to stop its current turn.
+
+        Posts the SDK's interrupt control request over HTTP. Whether the session runtime
+        picks it up from this channel is not confirmed; callers must check the status after.
+        """
+        event = {
+            "type": "control_request",
+            "request_id": str(uuid.uuid4()),
+            "session_id": self._sid(session_id),
+            "request": {"subtype": "interrupt"},
+        }
+        return self._post_events(session_id, [event])
 
 
 def extract_text(content) -> str:

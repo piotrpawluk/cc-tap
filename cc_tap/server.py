@@ -1,13 +1,16 @@
 """MCP server exposing Claude Code session tools."""
 
 import argparse
+import asyncio
 import functools
 import json
 import logging
 import os
 import re
+import subprocess
 import threading
 import time
+import uuid
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,7 +18,7 @@ from pathlib import Path
 import requests as req_lib
 from mcp.server.fastmcp import FastMCP
 
-from cc_tap import model
+from cc_tap import control, model
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
 from cc_tap.local import LinkStore, link_many, local_info, read_local_info
@@ -290,7 +293,6 @@ def _session_objects(origin: str, updated_after: str) -> tuple[list[dict], int]:
             raise ValueError(f"updated_after is not an ISO date or time: {updated_after!r}") from None
     else:
         cutoff = time.time() - DEFAULT_RECENT_DAYS * 86400
-    raws = [r for r in raws if model.epoch(r.get("updated_at", "")) >= cutoff]
 
     local_raws = [r for r in raws if model.origin(r) == "local"]
     local, unlinked = _with_retry(lambda c: link_many(c, local_raws, LinkStore(), CursorStore()))
@@ -301,6 +303,7 @@ def _session_objects(origin: str, updated_after: str) -> tuple[list[dict], int]:
             info.pop("transcript_modified_at", None)
     meta = model.MetaStore()
     sessions = [model.build(r, local.get(r["id"]), meta.get(r["id"])) for r in raws]
+    sessions = [s for s in sessions if model.epoch(s["last_activity_at"] or "") >= cutoff]
     sessions.sort(key=lambda s: s["last_activity_at"] or "", reverse=True)
     return sessions, unlinked
 
@@ -598,100 +601,204 @@ def probe_events(sid: str, params: str = "") -> str:
     return _dumps([probe(v) for v in variants if v or len(variants) == 1], indent=2, default=str)
 
 
-@mcp.tool()
-def send_message(message: str, sid: str = "", session_id: str = "") -> str:
-    """Send a message to a Claude Code session.
+def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool) -> str:
+    sid = _resolve_sid(sid, "")
+    if not text.strip():
+        raise ValueError("text is empty")
+    raw = _with_retry(lambda c: c.get_session(sid))
+    full_id = raw.get("id", sid)
+    status = model.status(raw)
+    if status == "offline":
+        raise ToolError(
+            "offline",
+            "The session's local process is not running, so it cannot receive messages.",
+            "Peter has to resume it on the Mac (claude --resume, or the session's own app); then send again.",
+        )
+    if status == "archived":
+        raise ValueError("the session is archived")
+    if status == "running" and not queue:
+        raise ToolError("busy", "The session is in the middle of a turn.", "Wait, or pass queue: true.")
 
-    Args:
-        sid: The session ID (with or without 'session_' prefix).
-        session_id: Deprecated alias of sid.
-        message: The message text to send.
-    """
-    session_id = _resolve_sid(sid, session_id)
-    result = _with_retry(lambda c: c.send_message(session_id, message))
-    return _dumps(result, indent=2)
-
-
-@mcp.tool()
-def send_and_wait(
-    message: str, sid: str = "", session_id: str = "", timeout: int = 120, poll_interval: float = 1.5
-) -> str:
-    """Send a message to a Claude Code session and wait for the full response.
-
-    Polls until the session produces a result event (turn complete), then returns
-    the assistant's response. Use this when you need the other session's answer.
-
-    Args:
-        sid: The session ID (with or without 'session_' prefix).
-        session_id: Deprecated alias of sid.
-        message: The message text to send.
-        timeout: Max seconds to wait for a response (default 120).
-        poll_interval: Seconds between polls (default 1.5).
-    """
-    session_id = _resolve_sid(sid, session_id)
-    tail, info = _tail(session_id, n=1)
-    if not info["complete"]:
-        return _dumps({"status": "not_sent", "message": _incomplete_note(info)}, indent=2)
-    cursor = tail[-1].get("uuid", "") if tail else ""
-    seen = {cursor}
-
-    _with_retry(lambda c: c.send_message(session_id, message))
-    client = _get_client()
-    client.send_presence(session_id)
-
-    deadline = time.time() + timeout
-    collected_text: list[str] = []
-
-    while time.time() < deadline:
-        time.sleep(poll_interval)
-        page = client.get_events_page(session_id, {"after_id": cursor} if cursor else None)
-        new_events = [e for e in page.get("data", []) if e.get("uuid") not in seen]
-        if not new_events:
-            continue
-        seen.update(e.get("uuid") for e in new_events)
-        cursor = new_events[-1].get("uuid") or cursor
-
-        tool_requests: list[dict] = []
-
-        for ev in new_events:
-            if ev["type"] == "assistant":
-                text = extract_text(ev.get("message", {}).get("content", []))
-                if text:
-                    collected_text.append(text)
-            elif ev["type"] == "control_request":
-                req = ev.get("request", {})
-                tool_requests.append(
-                    {
-                        "tool_name": req.get("tool_name", "?"),
-                        "description": req.get("description", ""),
-                        "request_id": req.get("tool_use_id") or ev.get("request_id", ""),
-                        "input": req.get("input", {}),
-                    }
-                )
-            elif ev["type"] == "result":
-                result: dict = {"status": "complete", "response": "\n\n".join(collected_text)}
-                cost = ev.get("total_cost_usd", 0)
-                if cost:
-                    result["cost_usd"] = cost
-                return _dumps(result, indent=2)
-
-        if tool_requests:
-            return _dumps(
-                {
-                    "status": "waiting_for_tool_approval",
-                    "response_so_far": "\n\n".join(collected_text),
-                    "pending_tool_requests": tool_requests,
-                },
-                indent=2,
+    cursor = ""
+    if wait:
+        tail, info = _tail(full_id, n=1)
+        if not info["complete"]:
+            raise ToolError(
+                "timeout", f"Not sent: {_incomplete_note(info)}", "Call again with the same arguments."
             )
+        cursor = tail[-1].get("uuid", "") if tail else ""
 
-    return _dumps(
-        {
-            "status": "timeout",
-            "response_so_far": "\n\n".join(collected_text),
-            "message": f"No result event within {timeout}s. Session may still be processing.",
-        },
-        indent=2,
+    config = control.load_config()
+    message_id = str(uuid.uuid4())
+    _with_retry(lambda c: c.send_message(full_id, control.tagged(config, text), message_id))
+    model.audit("send_message", full_id, control.digest(text), "sent")
+    client = _get_client()
+    try:
+        client.send_presence(full_id)
+    except req_lib.RequestException:
+        logger.info("presence heartbeat failed", exc_info=True)
+    if not wait:
+        return _dumps({"message_id": message_id, "status": "sent"})
+
+    result = control.wait_for_reply(client, full_id, cursor, timeout_s)
+    return _dumps({"message_id": message_id, **result})
+
+
+@mcp.tool()
+async def send_message(
+    sid: str, text: str, wait: bool = False, timeout_s: int = 120, queue: bool = False
+) -> str:
+    """Send a message to a session, optionally waiting for its reply.
+
+    The message is prefixed with the sender tag (default '[orchestrator]') so the session and
+    its owner can tell it from the user's own messages. Every call is written to the audit log.
+
+    Args:
+        sid: The session ID (with or without 'session_' prefix).
+        text: The message.
+        wait: If true, wait until the session finishes its turn, starts waiting for the user
+            (status waiting_permission / waiting_question with 'pending'), or timeout_s passes
+            (status running, timed_out true). Otherwise return the message_id at once.
+        timeout_s: How long to wait (default 120).
+        queue: Send even if the session is in the middle of a turn (otherwise error 'busy').
+    """
+    return await asyncio.to_thread(_errors(_send_message), sid, text, wait, timeout_s, queue)
+
+
+def _interrupt_session(sid: str) -> str:
+    sid = _resolve_sid(sid, "")
+    raw = _with_retry(lambda c: c.get_session(sid))
+    full_id = raw.get("id", sid)
+    before = model.status(raw)
+    if before != "running":
+        return _dumps({"status": before, "interrupted": False, "note": "The session was not running."})
+    _with_retry(lambda c: c.send_interrupt(full_id))
+    after = before
+    for _ in range(8):
+        time.sleep(1.5)
+        after = model.status(_with_retry(lambda c: c.get_session(full_id)))
+        if after != "running":
+            break
+    stopped = after != "running"
+    model.audit("interrupt_session", full_id, "", "stopped" if stopped else "still_running")
+    out = {"status": after, "interrupted": stopped}
+    if not stopped:
+        out["note"] = "Interrupt was sent but the session is still running; it may not have been delivered."
+    return _dumps(out)
+
+
+@mcp.tool()
+async def interrupt_session(sid: str) -> str:
+    """Stop the current turn of a session and report its status afterwards.
+
+    Args:
+        sid: The session ID (with or without 'session_' prefix).
+    """
+    return await asyncio.to_thread(_errors(_interrupt_session), sid)
+
+
+START_VISIBLE_TIMEOUT_S = 45
+
+
+def _start_session(
+    cwd: str, prompt: str, title: str, jira_key: str, branch: str, permission_mode: str
+) -> str:
+    config = control.load_config()
+    if not prompt.strip():
+        raise ValueError("prompt is empty")
+    if permission_mode not in control.PERMISSION_MODES:
+        raise ValueError(f"permission_mode must be one of {list(control.PERMISSION_MODES)}")
+    path = control.resolve_allowed_dir(config, cwd)
+    if path is None:
+        raise ToolError(
+            "cwd_not_allowed",
+            f"{cwd} is not an allowed directory.",
+            f"Allowed (including subdirectories): {config['allowed_dirs']}",
+        )
+    if not os.path.isdir(path):
+        raise ValueError(f"{path} does not exist")
+
+    meta = model.MetaStore()
+    raws = _raw_sessions()
+    running = [
+        r
+        for r in raws
+        if meta.get(r["id"]).get("started_by") == control.STARTED_BY and model.status(r) == "running"
+    ]
+    if len(running) >= config["max_running"]:
+        raise ToolError(
+            "limit_reached",
+            f"{len(running)} orchestrator-started sessions are running (limit {config['max_running']}).",
+            "Wait for one to finish its turn.",
+        )
+
+    title = (title or jira_key or "cc-tap session").strip()
+    if any((r.get("title") or "") == title and model.status(r) != "archived" for r in raws):
+        title = f"{title} {uuid.uuid4().hex[:4]}"  # the new session is recognised by its title
+    if branch:
+        prompt = f"Work on git branch '{branch}' (create it if it does not exist).\n\n{prompt}"
+    local_id = control.new_local_id()
+    command = control.start_command(config, prompt, title, local_id, permission_mode)
+    started_at = time.time()
+    try:
+        done = control.launch(command, path)
+    except (OSError, subprocess.SubprocessError) as e:
+        model.audit("start_session", "", f"{title} in {path}", f"launch_failed: {e}")
+        raise ToolError(
+            "bridge_error", f"Could not run {config['claude_bin']}: {e}", "Is Claude Code installed?"
+        ) from e
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "").strip()[-600:]
+        model.audit("start_session", "", f"{title} in {path}", f"exit_{done.returncode}")
+        raise ToolError(
+            "bridge_error", f"claude exited with {done.returncode}: {detail}", "Nothing was started."
+        )
+
+    found = None
+    deadline = time.time() + START_VISIBLE_TIMEOUT_S
+    while found is None and time.time() < deadline:
+        time.sleep(3)
+        found = control.find_started(_raw_sessions(), title, started_at)
+    if found is None:
+        model.audit("start_session", "", f"{title} in {path}", "started_but_not_visible")
+        raise ToolError(
+            "bridge_error",
+            f"The session was started locally (id {local_id}, title '{title}') but did not appear in the "
+            "session list, so cc-tap cannot reach it.",
+            "It probably runs without Remote Control. Check 'claude agents' on the Mac.",
+        )
+    stored = {"started_by": control.STARTED_BY, **({"jira_key": jira_key} if jira_key else {})}
+    meta.set(found["id"], stored)
+    model.audit("start_session", found["id"], f"{title} in {path} prompt {control.digest(prompt)}", "started")
+    out = model.build(found, {"cwd": path, "branch": None, "worktree": None}, stored)
+    out["local_session_id"] = local_id
+    return _dumps(out)
+
+
+@mcp.tool()
+async def start_session(
+    cwd: str,
+    prompt: str,
+    title: str = "",
+    jira_key: str = "",
+    branch: str = "",
+    permission_mode: str = "default",
+) -> str:
+    """Start a new background Claude Code session in an allowed directory and return it.
+
+    The session runs as a Claude Code background agent with Remote Control. Before it edits
+    files, Claude Code moves a background session into its own git worktree.
+
+    Args:
+        cwd: Working directory; must be one of the allowed directories or below one.
+        prompt: The task. It is prefixed with the sender tag.
+        title: Session title (default: the jira_key).
+        jira_key: Issue key stored in the session's meta.
+        branch: Git branch the session is told to work on.
+        permission_mode: default, acceptEdits, plan or auto.
+    """
+    return await asyncio.to_thread(
+        _errors(_start_session), cwd, prompt, title, jira_key, branch, permission_mode
     )
 
 

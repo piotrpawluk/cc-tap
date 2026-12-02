@@ -1,0 +1,206 @@
+"""Actions that change a session: sending a message and waiting for the reply, starting a session."""
+
+import hashlib
+import json
+import os
+import subprocess
+import time
+import uuid
+from collections.abc import Callable
+
+from cc_tap import model
+from cc_tap.tail import state_path
+
+DEFAULT_CONFIG = {
+    # start_session accepts these directories and anything below them.
+    "allowed_dirs": ["~/workspace/infra", "~/workspace/fb", "~/workspace/simple-rag"],
+    # Most sessions started by the orchestrator that may be running at once.
+    "max_running": 5,
+    "claude_bin": "claude",
+    # Optional settings file (e.g. deny rules) passed to every started session with --settings.
+    "session_settings_file": "",
+    # Put in front of every message and prompt sent by cc-tap, so it is not mistaken for the user's.
+    "sender_tag": "[orchestrator]",
+    # Pass --remote-control to started sessions; without Remote Control cc-tap cannot see them.
+    "start_with_remote_control": True,
+}
+# bypassPermissions and dontAsk are deliberately not offered.
+PERMISSION_MODES = ("default", "acceptEdits", "plan", "auto")
+RESPONSE_MAX_CHARS = 8000
+STARTED_BY = "orchestrator"
+
+
+def load_config() -> dict:
+    """Defaults overridden by ~/.cc-tap/config.json (or CC_TAP_STATE_DIR/config.json)."""
+    config = dict(DEFAULT_CONFIG)
+    try:
+        stored = json.loads(state_path("config.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        stored = {}
+    if isinstance(stored, dict):
+        config.update({k: v for k, v in stored.items() if k in DEFAULT_CONFIG})
+    return config
+
+
+def digest(text: str) -> str:
+    """A fingerprint of a message for the audit log, without its content."""
+    return f"sha256:{hashlib.sha256(text.encode()).hexdigest()[:16]} chars={len(text)}"
+
+
+def tagged(config: dict, text: str) -> str:
+    tag = str(config.get("sender_tag") or "").strip()
+    return f"{tag} {text}" if tag else text
+
+
+def resolve_allowed_dir(config: dict, cwd: str) -> str | None:
+    """The real path of cwd if it is an allowed directory or below one, else None."""
+    path = os.path.realpath(os.path.expanduser(cwd))
+    for allowed in config["allowed_dirs"]:
+        root = os.path.realpath(os.path.expanduser(allowed))
+        if path == root or path.startswith(root.rstrip("/") + "/"):
+            return path
+    return None
+
+
+def _request_id(event: dict) -> str:
+    return event.get("request_id") or (event.get("response") or {}).get("request_id") or ""
+
+
+def unanswered_requests(events: list[dict]) -> list[dict]:
+    """Requests to use a tool that have had no response or cancellation yet, oldest first."""
+    waiting: dict[str, dict] = {}
+    for event in events:
+        kind = event.get("type")
+        if kind == "control_request" and (event.get("request") or {}).get("subtype") == "can_use_tool":
+            waiting[_request_id(event)] = event
+        elif kind in ("control_response", "control_cancel_request"):
+            waiting.pop(_request_id(event), None)
+        elif kind == "result":
+            waiting.clear()
+    return list(waiting.values())
+
+
+def describe_pending(event: dict) -> dict:
+    request = event.get("request") or {}
+    tool = request.get("tool_name") or "?"
+    tool_input = request.get("input") or {}
+    if tool == "AskUserQuestion":
+        questions = tool_input.get("questions") or [{}]
+        first = questions[0] if isinstance(questions[0], dict) else {}
+        return {
+            "kind": "question",
+            "text": str(first.get("question") or "")[: model.PREVIEW_CHARS],
+            "request_id": _request_id(event),
+        }
+    detail = (
+        request.get("description")
+        or tool_input.get("description")
+        or tool_input.get("command")
+        or tool_input.get("file_path")
+        or json.dumps(tool_input, default=str)
+    )
+    return {
+        "kind": "permission",
+        "text": f"{tool}: {detail}"[: model.PREVIEW_CHARS],
+        "request_id": _request_id(event),
+    }
+
+
+def _assistant_text(event: dict) -> str:
+    if event.get("type") != "assistant" or event.get("parent_tool_use_id"):
+        return ""  # text of a subagent is not the session's answer
+    content = (event.get("message") or {}).get("content", [])
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+
+
+def _joined(texts: list[str]) -> str:
+    text = "\n\n".join(t for t in texts if t.strip())
+    return text if len(text) <= RESPONSE_MAX_CHARS else "… " + text[-(RESPONSE_MAX_CHARS - 2) :]
+
+
+def wait_for_reply(
+    client,
+    session_id: str,
+    cursor: str,
+    timeout_s: float,
+    poll_s: float = 1.5,
+    grace_s: float = 4.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict:
+    """Follow a session from `cursor` until its turn ends, it waits for the user, or time runs out.
+
+    A tool request counts as waiting only after it has stayed unanswered for `grace_s`:
+    requests allowed automatically are answered within moments.
+    """
+    deadline = clock() + timeout_s
+    seen = {cursor}
+    events: list[dict] = []
+    texts: list[str] = []
+    waiting_since: float | None = None
+    while clock() < deadline:
+        sleep(poll_s)
+        more = True
+        while more:
+            page = client.get_events_page(session_id, {"after_id": cursor} if cursor else None)
+            fresh = [e for e in page.get("data", []) if e.get("uuid") not in seen]
+            more = bool(page.get("has_more")) and bool(fresh)
+            for event in fresh:
+                seen.add(event.get("uuid"))
+                cursor = event.get("uuid") or cursor
+                events.append(event)
+                text = _assistant_text(event)
+                if text:
+                    texts.append(text)
+                if event.get("type") == "result":
+                    status = "error" if event.get("is_error") else "idle"
+                    return {"status": status, "response": _joined(texts)}
+        waiting = unanswered_requests(events)
+        if not waiting:
+            waiting_since = None
+        elif waiting_since is None:
+            waiting_since = clock()
+        elif clock() - waiting_since >= grace_s:
+            pending = describe_pending(waiting[0])
+            return {
+                "status": f"waiting_{pending['kind']}",
+                "pending": pending,
+                "response_so_far": _joined(texts),
+            }
+    return {"status": "running", "timed_out": True, "response_so_far": _joined(texts)}
+
+
+def start_command(config: dict, prompt: str, title: str, local_id: str, permission_mode: str) -> list[str]:
+    """The command that starts a background Claude Code session with Remote Control."""
+    command = [config["claude_bin"], "--bg", "--name", title, "--session-id", local_id]
+    if config.get("start_with_remote_control"):
+        command += ["--remote-control", title]
+    command += ["--permission-mode", permission_mode]
+    settings = os.path.expanduser(str(config.get("session_settings_file") or ""))
+    if settings:
+        command += ["--settings", settings]
+    return [*command, "--", tagged(config, prompt)]
+
+
+def launch(command: list[str], cwd: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        command, cwd=cwd, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL, check=False
+    )
+
+
+def new_local_id() -> str:
+    return str(uuid.uuid4())
+
+
+def find_started(raws: list[dict], title: str, started_at: float) -> dict | None:
+    """The local API session with this title created since the launch, newest first."""
+    matches = [
+        r
+        for r in raws
+        if model.origin(r) == "local"
+        and (r.get("title") or "") == title
+        and model.epoch(r.get("created_at", "")) >= started_at - 10
+    ]
+    return max(matches, key=lambda r: r.get("created_at", ""), default=None)

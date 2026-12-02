@@ -148,33 +148,6 @@ def test_read_session_warns_when_history_is_incomplete(fake):
     assert "[ASSISTANT 2026-10-23T13:49:08Z] hi" in out
 
 
-def test_send_and_wait_does_not_send_before_history_is_caught_up(fake):
-    fake.tail_info = {"complete": False, "stopped": "budget", "forward_events": 3, "newest_event_at": "t3"}
-    out = json.loads(text(call("send_and_wait", {"sid": SID, "message": "go"})))
-    assert out["status"] == "not_sent"
-    assert not hasattr(fake, "sent")
-
-
-def test_send_and_wait_polls_after_the_last_known_event(fake, monkeypatch):
-    polled = []
-
-    def page(session_id, params=None):
-        polled.append(params)
-        new = [
-            {"uuid": "3", "type": "assistant", "message": {"content": "old"}},
-            {"uuid": "4", "type": "assistant", "message": {"content": "answer"}},
-            {"uuid": "5", "type": "result"},
-        ]
-        return {"data": new, "has_more": False}
-
-    monkeypatch.setattr(fake, "get_events_page", page)
-    monkeypatch.setattr(fake, "send_message", lambda sid, msg: {}, raising=False)
-    monkeypatch.setattr(fake, "send_presence", lambda sid: 20, raising=False)
-    out = json.loads(text(call("send_and_wait", {"sid": SID, "message": "go", "poll_interval": 0})))
-    assert polled == [{"after_id": "3"}]
-    assert out == {"status": "complete", "response": "answer"}
-
-
 def test_read_session_masks_secrets_and_skips_empty_events(fake):
     fake.tail_events = [
         {
@@ -489,3 +462,131 @@ def test_shared_transcript_does_not_set_last_activity(v2, monkeypatch):
     by_sid = {s["sid"]: s for s in listed()["sessions"]}
     assert by_sid["session_01A"]["last_activity_at"] == "2999-01-03T00:00:00Z"
     assert by_sid["session_01B"]["last_activity_at"] == "2999-01-02T00:00:00Z"
+
+
+@pytest.fixture
+def actions(v2, monkeypatch):
+    v2.sent = []
+    monkeypatch.setattr(
+        v2, "send_message", lambda sid, msg, mid=None: v2.sent.append((sid, msg)), raising=False
+    )
+    monkeypatch.setattr(v2, "send_presence", lambda sid: 20, raising=False)
+    return v2
+
+
+def tool(name, args):
+    return json.loads(text(call(name, args)))
+
+
+def test_send_message_tags_the_text_and_audits_without_content(actions, tmp_path):
+    out = tool("send_message", {"sid": "01A", "text": "apply the review notes"})
+    assert out["status"] == "sent"
+    assert out["message_id"]
+    assert actions.sent == [("session_01A", "[orchestrator] apply the review notes")]
+    entry = json.loads((tmp_path / "audit.jsonl").read_text())
+    assert entry["tool"] == "send_message"
+    assert entry["sid"] == "session_01A"
+    assert "review" not in entry["summary"]
+    assert entry["summary"].startswith("sha256:")
+
+
+def test_send_message_refuses_offline_and_busy_sessions(actions, monkeypatch):
+    assert tool("send_message", {"sid": "01B", "text": "hi"})["error"]["code"] == "offline"
+    monkeypatch.setitem(SESSIONS[0], "status_bucket", "working")
+    assert tool("send_message", {"sid": "01A", "text": "hi"})["error"]["code"] == "busy"
+    assert actions.sent == []
+    assert tool("send_message", {"sid": "01A", "text": "hi", "queue": True})["status"] == "sent"
+
+
+def test_send_message_wait_returns_the_reply(actions, monkeypatch):
+    actions.tail_events = [{"uuid": "c0", "type": "result"}]
+    monkeypatch.setattr(
+        server.control,
+        "wait_for_reply",
+        lambda client, sid, cursor, timeout_s: {
+            "status": "idle",
+            "response": f"after {cursor} in {timeout_s}s",
+        },
+    )
+    out = tool("send_message", {"sid": "01A", "text": "go", "wait": True, "timeout_s": 30})
+    assert out["status"] == "idle"
+    assert out["response"] == "after c0 in 30s"
+    assert out["message_id"]
+
+
+def test_send_message_wait_does_not_send_before_history_is_caught_up(actions):
+    actions.tail_info = {"complete": False, "stopped": "budget", "forward_events": 3, "newest_event_at": "t3"}
+    assert tool("send_message", {"sid": "01A", "text": "go", "wait": True})["error"]["code"] == "timeout"
+    assert actions.sent == []
+
+
+def test_interrupt_session_on_a_session_that_is_not_running(actions):
+    assert tool("interrupt_session", {"sid": "01A"}) == {
+        "status": "waiting_permission",
+        "interrupted": False,
+        "note": "The session was not running.",
+    }
+
+
+@pytest.fixture
+def starting(actions, monkeypatch, tmp_path):
+    allowed = tmp_path / "infra"
+    allowed.mkdir()
+    (tmp_path / "config.json").write_text(json.dumps({"allowed_dirs": [str(allowed)], "max_running": 1}))
+    actions.launched = []
+
+    class Done:
+        returncode = 0
+        stdout = stderr = ""
+
+    def launch(command, cwd):
+        actions.launched.append((command, cwd))
+        SESSIONS.append(
+            {
+                "id": "session_01NEW",
+                "title": command[command.index("--name") + 1],
+                "environment_kind": "bridge",
+                "connection_status": "connected",
+                "session_status": "running",
+                "created_at": "2999-01-01T00:00:00Z",
+                "updated_at": "2999-01-01T00:00:00Z",
+            }
+        )
+        return Done()
+
+    monkeypatch.setattr(server.control, "launch", launch)
+    monkeypatch.setattr(server.time, "sleep", lambda s: None)
+    yield allowed
+    SESSIONS[:] = [s for s in SESSIONS if s["id"] != "session_01NEW"]
+
+
+def test_start_session_starts_in_an_allowed_directory(actions, starting, tmp_path):
+    out = tool(
+        "start_session", {"cwd": str(starting), "prompt": "analyse", "jira_key": "PC-900", "branch": "PC-900"}
+    )
+    assert out["sid"] == "session_01NEW"
+    assert out["title"] == "PC-900"
+    assert out["cwd"] == str(starting.resolve())
+    assert out["meta"]["jira_key"] == "PC-900"
+    assert out["meta"]["started_by"] == "orchestrator"
+    command, cwd = actions.launched[0]
+    assert cwd == str(starting.resolve())
+    assert command[-1].startswith("[orchestrator] Work on git branch 'PC-900'")
+    assert json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])["result"] == "started"
+
+
+def test_start_session_refuses_other_directories_and_modes(actions, starting, tmp_path):
+    assert tool("start_session", {"cwd": str(tmp_path), "prompt": "x"})["error"]["code"] == "cwd_not_allowed"
+    bad_mode = {"cwd": str(starting), "prompt": "x", "permission_mode": "bypassPermissions"}
+    assert tool("start_session", bad_mode)["error"]["code"] == "invalid_argument"
+    assert actions.launched == []
+
+
+def test_start_session_respects_the_running_limit(actions, starting):
+    assert (
+        tool("start_session", {"cwd": str(starting), "prompt": "one", "title": "first"})["sid"]
+        == "session_01NEW"
+    )
+    second = tool("start_session", {"cwd": str(starting), "prompt": "two", "title": "second"})
+    assert second["error"]["code"] == "limit_reached"
+    assert len(actions.launched) == 1
