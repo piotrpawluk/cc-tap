@@ -173,3 +173,36 @@ def test_send_and_wait_polls_after_the_last_known_event(fake, monkeypatch):
     out = json.loads(text(call("send_and_wait", {"sid": SID, "message": "go", "poll_interval": 0})))
     assert polled == [{"after_id": "3"}]
     assert out == {"status": "complete", "response": "answer"}
+
+
+def test_read_session_masks_secrets_and_skips_empty_events(fake):
+    fake.tail_events = [
+        {
+            "uuid": "1",
+            "type": "user",
+            "created_at": "t1",
+            "message": {"content": "creds: password: Hunter2! ok"},
+        },
+        {"uuid": "2", "type": "result"},
+        {
+            "uuid": "3",
+            "type": "assistant",
+            "created_at": "t3",
+            "message": {"content": [{"type": "thinking"}]},
+        },
+        {"uuid": "4", "type": "result", "created_at": "t4", "is_error": True},
+    ]
+    out = text(call("read_session", {"sid": SID, "last_n": 2}))
+    assert "Hunter2!" not in out
+    assert "[USER t1] creds: password: ***REDACTED*** ok" in out
+    assert "[RESULT ERROR t4]" in out
+    assert out.count("[RESULT") == 1
+
+
+def test_get_session_events_masks_secrets(fake):
+    fake.tail_events = [
+        {"uuid": "1", "type": "user", "message": {"content": "glpat-" + "AbCdEf0123456789xyz_"}}
+    ]
+    out = text(call("get_session_events", {"sid": SID}))
+    assert "glpat-" not in out
+    assert json.loads(out)["events"][0]["message"]["content"] == "***REDACTED***"

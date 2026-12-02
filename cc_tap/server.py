@@ -11,13 +11,17 @@ from mcp.server.fastmcp import FastMCP
 
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
+from cc_tap.redact import redact, redact_text
 from cc_tap.tail import CursorStore, read_tail
 
 logger = logging.getLogger(__name__)
 
 mcp = FastMCP(
     "cc-tap",
-    instructions="Bridge to Claude Code sessions — list, read, and interact with active sessions",
+    instructions=(
+        "Bridge to Claude Code sessions — list, read, and interact with active sessions. "
+        "Recognisable secrets in results are masked as ***REDACTED***."
+    ),
 )
 
 _client: CCRClient | None = None
@@ -64,6 +68,33 @@ def _with_retry(fn):
             client = _get_client()
             return fn(client)
         raise
+
+
+def _dumps(value, **_ignored) -> str:
+    """Serialise a tool result as JSON with secrets masked."""
+    return json.dumps(redact(value), indent=2, default=str)
+
+
+def _render(event: dict) -> str | None:
+    """One line of conversation for an event, or None if it has nothing to show."""
+    ts = event.get("created_at", "")
+    kind = event.get("type")
+    if kind == "user":
+        text = extract_text(event.get("message", {}).get("content", ""))
+        return f"[USER {ts}] {text}" if text.strip() else None
+    if kind == "assistant":
+        text = extract_text(event.get("message", {}).get("content", []))
+        return f"[ASSISTANT {ts}] {text}" if text.strip() else None
+    if kind == "result":
+        cost = event.get("total_cost_usd", 0) or 0
+        usage = event.get("usage") or {}
+        tokens_in = usage.get("input_tokens", 0) or 0
+        tokens_out = usage.get("output_tokens", 0) or 0
+        if not (event.get("is_error") or cost or tokens_in or tokens_out):
+            return None
+        error = " ERROR" if event.get("is_error") else ""
+        return f"[RESULT{error} {ts}] cost=${cost:.4f} in={tokens_in} out={tokens_out}"
+    return None
 
 
 def _tail(session_id: str, want=None, n: int = 50) -> tuple[list[dict], dict]:
@@ -148,7 +179,7 @@ def list_sessions(
         shown = data[:limit] if limit > 0 else data
         if not full:
             shown = [_slim(s) for s in shown]
-        return json.dumps(
+        return _dumps(
             {"matched": len(data), "returned": len(shown), "api_page": api_page, "sessions": shown},
             indent=2,
             default=str,
@@ -162,7 +193,7 @@ def list_sessions(
         lines.append(f"- [{s.status}] {s.title}  (id: {s.id})")
     if len(sessions) > 30:
         lines.append(f"  ... and {len(sessions) - 30} more")
-    return "\n".join(lines)
+    return redact_text("\n".join(lines))
 
 
 @mcp.tool()
@@ -175,7 +206,7 @@ def get_session_info(sid: str = "", session_id: str = "") -> str:
     """
     session_id = _resolve_sid(sid, session_id)
     s = _with_retry(lambda c: c.get_session(session_id))
-    return json.dumps(s, indent=2)
+    return _dumps(s, indent=2)
 
 
 @mcp.tool()
@@ -185,35 +216,18 @@ def read_session(sid: str = "", session_id: str = "", last_n: int = 20) -> str:
     Args:
         sid: The session ID (with or without 'session_' prefix).
         session_id: Deprecated alias of sid.
-        last_n: Number of recent events to return (default 20).
+        last_n: Number of recent events to return (default 20). Only events with something to
+            show count: messages with text, and results that carry a cost, token usage or an error.
     """
     session_id = _resolve_sid(sid, session_id)
-    events, info = _tail(
-        session_id, want=lambda e: e.get("type") in ("user", "assistant", "result"), n=last_n
-    )
+    events, info = _tail(session_id, want=lambda e: _render(e) is not None, n=last_n)
 
-    conv = [e for e in events if e["type"] in ("user", "assistant", "result")]
-    recent = conv[-last_n:]
+    recent = [line for line in map(_render, events) if line is not None][-last_n:]
 
     header = f"Showing last {len(recent)} conversation events (newest event: {info['newest_event_at']}):\n"
     if not info["complete"]:
         header = f"WARNING: {_incomplete_note(info)}\n{header}"
-    lines = [header]
-    for ev in recent:
-        ts = ev.get("created_at", "")
-        if ev["type"] == "user":
-            text = extract_text(ev.get("message", {}).get("content", ""))
-            lines.append(f"[USER {ts}] {text}")
-        elif ev["type"] == "assistant":
-            text = extract_text(ev.get("message", {}).get("content", []))
-            if text:
-                lines.append(f"[ASSISTANT {ts}] {text}")
-        elif ev["type"] == "result":
-            cost = ev.get("total_cost_usd", 0)
-            tokens_in = ev.get("usage", {}).get("input_tokens", 0)
-            tokens_out = ev.get("usage", {}).get("output_tokens", 0)
-            lines.append(f"[RESULT] cost=${cost:.4f} in={tokens_in} out={tokens_out}")
-    return "\n\n".join(lines)
+    return redact_text("\n\n".join([header, *recent]))
 
 
 @mcp.tool()
@@ -241,7 +255,7 @@ def get_session_events(
 
     events, info = _tail(session_id, want=want, n=last_n)
     matching = [e for e in events if want(e)]
-    return json.dumps(
+    return _dumps(
         {"history": info, "searched_events": len(events), "events": matching[-last_n:]}, indent=2, default=str
     )
 
@@ -283,7 +297,7 @@ def probe_events(sid: str, params: str = "") -> str:
         }
 
     variants = [v.strip() for v in params.split(";")] if params.strip() else [""]
-    return json.dumps([probe(v) for v in variants if v or len(variants) == 1], indent=2, default=str)
+    return _dumps([probe(v) for v in variants if v or len(variants) == 1], indent=2, default=str)
 
 
 @mcp.tool()
@@ -297,7 +311,7 @@ def send_message(message: str, sid: str = "", session_id: str = "") -> str:
     """
     session_id = _resolve_sid(sid, session_id)
     result = _with_retry(lambda c: c.send_message(session_id, message))
-    return json.dumps(result, indent=2)
+    return _dumps(result, indent=2)
 
 
 @mcp.tool()
@@ -319,7 +333,7 @@ def send_and_wait(
     session_id = _resolve_sid(sid, session_id)
     tail, info = _tail(session_id, n=1)
     if not info["complete"]:
-        return json.dumps({"status": "not_sent", "message": _incomplete_note(info)}, indent=2)
+        return _dumps({"status": "not_sent", "message": _incomplete_note(info)}, indent=2)
     cursor = tail[-1].get("uuid", "") if tail else ""
     seen = {cursor}
 
@@ -361,10 +375,10 @@ def send_and_wait(
                 cost = ev.get("total_cost_usd", 0)
                 if cost:
                     result["cost_usd"] = cost
-                return json.dumps(result, indent=2)
+                return _dumps(result, indent=2)
 
         if tool_requests:
-            return json.dumps(
+            return _dumps(
                 {
                     "status": "waiting_for_tool_approval",
                     "response_so_far": "\n\n".join(collected_text),
@@ -373,7 +387,7 @@ def send_and_wait(
                 indent=2,
             )
 
-    return json.dumps(
+    return _dumps(
         {
             "status": "timeout",
             "response_so_far": "\n\n".join(collected_text),
