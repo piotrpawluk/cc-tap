@@ -664,7 +664,8 @@ def read_session(
             ones. Either an event_id or an ISO date/time such as '2026-11-05'.
         roles: Which roles to return: user, assistant, tool, interrupted, error. Default: all but
             tool. A tool event is one line naming the tool and what it ran, with 'outcome': ok,
-            error, blocked (stopped by a rule or hook) or denied (refused by the user).
+            error, blocked (stopped by a rule or hook) or denied (refused by the user). 'ok' means
+            the call ran and the tool reported no error, not that the command achieved its goal.
         max_chars: Hard upper bound on the total size of the event texts (default 8000).
         include_tool_output: With the tool role, also return tool results, cut to their first line.
         format: 'json' (default) or 'text' for a plain transcript without tool events.

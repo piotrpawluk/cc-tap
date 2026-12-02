@@ -129,7 +129,8 @@ Domyślnie lista i tablica pokazują sesje lokalne aktywne w ostatnich 14 dniach
 | `read_session` | `sid`, `last_n` (20), `since_event_id`, `before`, `roles[]`, `max_chars` (8000), `include_tool_output` (false), `format` (`json`) | `events[]`: `event_id`, `role`, `text`, `ts`, od najstarszego; `truncated`, `next_since_event_id`, `older_before` |
 
 - Jedno zdarzenie sesji daje jeden wpis. Role: `user`, `assistant`, `tool`, `interrupted`, `error`; domyślnie wszystkie poza `tool`.
-- Wpis `tool` to jedna linia z narzędziem i tym, co uruchomiło, np. `Bash: pytest -q`, oraz pole `outcome`: `ok`, `error`, `blocked` (zatrzymane regułą lub hookiem) albo `denied` (odrzucone przez Petera). Pola nie ma, gdy wynik wywołania nie został jeszcze odczytany. Wyniki narzędzi pojawiają się tylko z `include_tool_output: true`, skrócone do pierwszej linii.
+- Wpis `tool` to jedna linia z narzędziem i tym, co uruchomiło, np. `Bash: pytest -q`, oraz pole `outcome`: `ok`, `error`, `blocked` (zatrzymane regułą lub hookiem) albo `denied` (odrzucone przez Petera). Pola nie ma, gdy wynik wywołania nie został jeszcze odczytany.
+- `outcome: ok` znaczy, że wywołanie nie zostało zatrzymane i narzędzie nie zgłosiło błędu. Nie znaczy, że polecenie osiągnęło cel: polecenie powłoki zakończone potokiem (np. `… | head`) zgłasza powodzenie także wtedy, gdy jego pierwsza część zawiodła. O skutku mówi odpowiedź sesji albo wynik narzędzia z `include_tool_output`. Wyniki narzędzi pojawiają się tylko z `include_tool_output: true`, skrócone do pierwszej linii.
 - `last_n` liczy tylko zdarzenia żądanych ról; puste zdarzenia `result` są pomijane.
 - `since_event_id` zwraca to, co stało się po wskazanym zdarzeniu. Gdy jest tego więcej, niż się mieści, `truncated` jest prawdą, a `next_since_event_id` wskazuje, skąd czytać dalej. Każdy odczyt najnowszych zdarzeń też zwraca `next_since_event_id`, więc orkiestrator może śledzić sesję przyrostowo. To kursor na najnowsze zdarzenie sesji dowolnego typu, niezależny od filtra `roles`; nie musi być żadnym ze zwróconych zdarzeń.
 - `before` przyjmuje `event_id` albo datę lub czas ISO i czyta wstecz; `older_before` w wyniku podaje, skąd cofać się dalej, i jest pomijane, gdy odczyt doszedł do początku sesji.
@@ -207,7 +208,9 @@ Sesje startowane przez `start_session` dostają plik ustawień z hookiem `PreToo
 | `glab ci trigger qa_aoa_deploy` lub `stg_aoa_deploy` | przechodzi |
 | `glab ci trigger` lub `retry` z numerem joba, bez nazwy albo z nieznanym jobem | pytanie do Petera |
 | zapis przez API GitLaba (`glab api` lub `curl` z metodą POST, PUT, PATCH, DELETE albo z danymi) | pytanie do Petera |
-| odczyt przez API i pozostałe polecenia | zwykły tok uprawnień |
+| odczyt przez API (`glab api` bez metody zapisu i bez danych) i pozostałe polecenia | zwykły tok uprawnień, czyli bez pytania |
+
+Odczyt przez `glab api` celowo nie wymaga zgody (decyzja Petera z 2.12.2026): sesje często podglądają pipeline'y, a uruchomienie joba tą drogą i tak jest blokowane.
 
 Odmowa niesie uzasadnienie dla sesji: że produkcję wdraża tylko Peter, że blokada dotyczy tylko tego joba i żeby nie szukać obejścia. Bez uzasadnienia sesja po odmowie zakładała, że zablokowane są także inne polecenia.
 
@@ -290,7 +293,8 @@ Testy wykonuje się przez mostek `remote-devices`, z rozmowy w aplikacji Claude.
 - [x] `board` zwraca wiersz na sesję z etapem i statusem, w odpowiedzi poniżej 2000 znaków.
 - [ ] Sesja wystartowana przez orkiestratora nie może uruchomić joba `prod_aoa_deploy`. Sprawdzone na poleceniach `echo` (hook odmawia przy nazwie joba i przy API, pyta przy numerze); niesprawdzone na prawdziwym pipeline w komponencie z GitLaba.
 - [ ] `glab ci trigger qa_aoa_deploy` w komponencie z GitLaba przechodzi bez pytania.
-- [ ] `read_session` w formacie JSON z `since_event_id` oddaje kolejne zdarzenia bez powtórek i braków. Pokryte testami jednostkowymi; niesprawdzone przez mostek.
+- [x] `read_session` w formacie JSON z `since_event_id` oddaje kolejne zdarzenia bez powtórek i braków, także po odczycie z filtrem `roles`.
+- [x] Zdarzenie `tool` zablokowane przez hook ma `outcome: blocked`.
 - [ ] `read_session` na sesji zawierającej token `glpat-...` zwraca go zamaskowany. Pokryte testami jednostkowymi; na żywo potwierdzone tylko maskowanie haseł.
 
 ## Do zrobienia
