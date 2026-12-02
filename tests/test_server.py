@@ -735,7 +735,7 @@ def test_read_session_returns_json_events(fake):
         },
     ]
     assert out["truncated"] is False
-    assert out["older_before"] == message(1)["uuid"]
+    assert "older_before" not in out
     assert out["next_since_event_id"] == message(3)["uuid"]
 
 
@@ -789,3 +789,39 @@ def test_read_session_since_event_id_validation(fake):
     assert read({"sid": SID, "since_event_id": "nope"})["error"]["code"] == "invalid_argument"
     both = {"sid": SID, "since_event_id": message(1)["uuid"], "before": "2026-11-05"}
     assert read(both)["error"]["code"] == "invalid_argument"
+
+
+def test_tool_events_carry_their_outcome(fake):
+    blocked = tool_output(3, "PreToolUse:Bash hook error: Blocked by cc-tap: production")
+    blocked["message"]["content"][0]["tool_use_id"] = "t2"
+    fine = tool_output(5, "test")
+    fine["message"]["content"][0]["tool_use_id"] = "t4"
+    fake.tail_events = [
+        tool_call(2, "echo prod_aoa_deploy"),
+        blocked,
+        tool_call(4, "echo test"),
+        fine,
+        tool_call(6, "ls"),
+    ]
+    events = read({"sid": SID, "roles": ["tool"]})["events"]
+    assert [(e["text"], e.get("outcome")) for e in events] == [
+        ("Bash: echo prod_aoa_deploy", "blocked"),
+        ("Bash: echo test", "ok"),
+        ("Bash: ls", None),
+    ]
+
+
+def test_filtered_view_returns_the_session_cursor_and_no_false_older_page(history):
+    history.events.append(message(21, "user", "latest"))
+    out = read({"sid": SID, "roles": ["user"], "last_n": 5})
+    assert [e["text"] for e in out["events"]] == ["latest"]
+    assert out["next_since_event_id"] == message(21)["uuid"]
+    assert "older_before" not in out
+    full = read({"sid": SID, "last_n": 3})
+    assert full["older_before"] == full["events"][0]["event_id"]
+    assert full["next_since_event_id"] == message(21)["uuid"]
+
+
+def test_since_reports_the_newest_event_time(history):
+    out = read({"sid": SID, "since_event_id": message(18)["uuid"]})
+    assert out["newest_event_at"] == message(20)["created_at"]

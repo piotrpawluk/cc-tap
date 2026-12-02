@@ -145,7 +145,7 @@ SINCE_MAX_PAGES = 5
 ENTRY_OVERHEAD = 90
 
 
-def _entry(event: dict, include_tool_output: bool = False) -> dict | None:
+def _entry(event: dict, include_tool_output: bool = False, outcomes: dict | None = None) -> dict | None:
     """An event as {event_id, role, text, ts}, or None if it carries nothing of the conversation.
 
     One event gives one entry. Tool calls are a single line naming the tool and what it ran;
@@ -155,6 +155,7 @@ def _entry(event: dict, include_tool_output: bool = False) -> dict | None:
     content = (event.get("message") or {}).get("content", "")
     blocks = content if isinstance(content, list) else []
     role, text = None, ""
+    outcome = None
     if kind == "user":
         text = extract_text(content).strip()
         if text.startswith("[Request interrupted"):
@@ -175,12 +176,12 @@ def _entry(event: dict, include_tool_output: bool = False) -> dict | None:
         if text:
             role = "assistant"
         else:
-            calls = [
-                model.describe_action(str(b.get("name") or "?"), b.get("input"))["text"]
-                for b in blocks
-                if isinstance(b, dict) and b.get("type") == "tool_use"
-            ]
+            uses = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
+            calls = [model.describe_action(str(b.get("name") or "?"), b.get("input"))["text"] for b in uses]
             role, text = ("tool", "\n".join(calls)) if calls else (None, "")
+            # The worst outcome of the calls in this event; absent if their results were not read.
+            found = {(outcomes or {}).get(str(b.get("id"))) for b in uses}
+            outcome = next((o for o in ("blocked", "denied", "error", "ok") if o in found), None)
     elif kind == "result" and event.get("is_error"):
         role, text = (
             "error",
@@ -188,12 +189,15 @@ def _entry(event: dict, include_tool_output: bool = False) -> dict | None:
         )
     if role is None:
         return None
-    return {
+    made = {
         "event_id": event.get("uuid"),
         "role": role,
         "text": redact_text(text),
         "ts": event.get("created_at"),
     }
+    if outcome:
+        made["outcome"] = outcome
+    return made
 
 
 def _fit_entries(entries: list[dict], max_chars: int, keep: str) -> tuple[list[dict], int]:
@@ -263,6 +267,8 @@ def _conversation(session_id: str, n: int, before: str, shown=None) -> tuple[lis
             info["back_pages"] = info.get("back_pages", 0) + pages
             info["reached_before"] = bool(events) and older(events[0])
             events = [e for e in events if older(e)]
+    info["last_event_id"] = events[-1].get("uuid") if events else None
+    info["window"] = events
     return [e for e in events if shown(e)][-n:], info
 
 
@@ -657,7 +663,8 @@ def read_session(
         before: Without since_event_id: read events older than this point instead of the newest
             ones. Either an event_id or an ISO date/time such as '2026-11-05'.
         roles: Which roles to return: user, assistant, tool, interrupted, error. Default: all but
-            tool. A tool event is one line naming the tool and what it ran.
+            tool. A tool event is one line naming the tool and what it ran, with 'outcome': ok,
+            error, blocked (stopped by a rule or hook) or denied (refused by the user).
         max_chars: Hard upper bound on the total size of the event texts (default 8000).
         include_tool_output: With the tool role, also return tool results, cut to their first line.
         format: 'json' (default) or 'text' for a plain transcript without tool events.
@@ -680,14 +687,17 @@ def read_session(
     except ValueError as e:
         return _error("invalid_argument", str(e))
 
+    outcomes: dict[str, str] = {}
+
     def entry(event: dict) -> dict | None:
-        made = _entry(event, include_tool_output)
+        made = _entry(event, include_tool_output, outcomes)
         return made if made and made["role"] in role_set else None
 
     wanted = lambda e: entry(e) is not None  # noqa: E731
     out: dict = {}
     if since_event_id:
         events, more = _since(session_id, since_event_id, wanted, last_n)
+        outcomes.update(control.tool_outcomes(events))
         entries = [made for made in map(entry, events) if made]
         kept, dropped = _fit_entries(entries[:last_n], max_chars, keep="oldest")
         truncated = more or dropped > 0 or len(entries) > last_n
@@ -696,16 +706,21 @@ def read_session(
             out["next_since_event_id"] = kept[-1]["event_id"] if truncated else events[-1].get("uuid")
         else:
             out["next_since_event_id"] = events[-1].get("uuid") if events else since_event_id
+        if events and not truncated:
+            out["newest_event_at"] = events[-1].get("created_at")
     else:
         events, info = _conversation(session_id, last_n, before, shown=wanted)
+        outcomes.update(control.tool_outcomes(info.pop("window", [])))
         entries = [made for made in map(entry, events) if made]
         kept, dropped = _fit_entries(entries, max_chars, keep="newest")
         out = {"events": kept, "truncated": dropped > 0}
-        if kept:
+        # Fewer events than asked for, with paging back not cut short, means the start was reached.
+        reached_start = len(entries) < last_n and info.get("back_pages", 0) < BEFORE_ID_MAX_PAGES
+        if kept and (dropped or not reached_start):
             out["older_before"] = kept[0]["event_id"]
-            if not before:
-                out["next_since_event_id"] = events[-1].get("uuid")
         if not before:
+            # The newest event of the session, whatever its role: a cursor, not a message.
+            out["next_since_event_id"] = info.get("last_event_id")
             out["newest_event_at"] = info["newest_event_at"]
         if not info["complete"]:
             out["warning"] = _incomplete_note(info)

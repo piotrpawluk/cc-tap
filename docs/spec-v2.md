@@ -13,7 +13,7 @@ Orkiestrator umie:
 - wysłać do sesji polecenie i odebrać wynik,
 - wykryć, że sesja czeka na Petera (pytanie, zgoda), i mu to zgłosić.
 
-Poza zakresem: zatwierdzanie zgód w imieniu Petera, merge, wdrożenia na produkcję, archiwizacja i usuwanie sesji.
+Poza zakresem: zatwierdzanie zgód w imieniu Petera, merge, wdrożenia na produkcję, archiwizacja i usuwanie sesji, własne powiadomienia systemowe. O sesji czekającej na decyzję Peter dowiaduje się z powiadomień Claude; do tematu wracamy, jeśli okażą się niewystarczające.
 
 cc-tap widzi wyłącznie sesje z włączonym Remote Control. Sesje otwarte bez niego (np. w aplikacji desktopowej z wyłączonym ustawieniem "Connect new sessions to Remote Control") nie pojawiają się na liście.
 
@@ -129,10 +129,10 @@ Domyślnie lista i tablica pokazują sesje lokalne aktywne w ostatnich 14 dniach
 | `read_session` | `sid`, `last_n` (20), `since_event_id`, `before`, `roles[]`, `max_chars` (8000), `include_tool_output` (false), `format` (`json`) | `events[]`: `event_id`, `role`, `text`, `ts`, od najstarszego; `truncated`, `next_since_event_id`, `older_before` |
 
 - Jedno zdarzenie sesji daje jeden wpis. Role: `user`, `assistant`, `tool`, `interrupted`, `error`; domyślnie wszystkie poza `tool`.
-- Wpis `tool` to jedna linia z narzędziem i tym, co uruchomiło, np. `Bash: pytest -q`. Wyniki narzędzi pojawiają się tylko z `include_tool_output: true`, skrócone do pierwszej linii.
+- Wpis `tool` to jedna linia z narzędziem i tym, co uruchomiło, np. `Bash: pytest -q`, oraz pole `outcome`: `ok`, `error`, `blocked` (zatrzymane regułą lub hookiem) albo `denied` (odrzucone przez Petera). Pola nie ma, gdy wynik wywołania nie został jeszcze odczytany. Wyniki narzędzi pojawiają się tylko z `include_tool_output: true`, skrócone do pierwszej linii.
 - `last_n` liczy tylko zdarzenia żądanych ról; puste zdarzenia `result` są pomijane.
-- `since_event_id` zwraca to, co stało się po wskazanym zdarzeniu. Gdy jest tego więcej, niż się mieści, `truncated` jest prawdą, a `next_since_event_id` wskazuje, skąd czytać dalej. Każdy odczyt najnowszych zdarzeń też zwraca `next_since_event_id`, więc orkiestrator może śledzić sesję przyrostowo.
-- `before` przyjmuje `event_id` albo datę lub czas ISO i czyta wstecz; `older_before` w wyniku podaje, skąd cofać się dalej.
+- `since_event_id` zwraca to, co stało się po wskazanym zdarzeniu. Gdy jest tego więcej, niż się mieści, `truncated` jest prawdą, a `next_since_event_id` wskazuje, skąd czytać dalej. Każdy odczyt najnowszych zdarzeń też zwraca `next_since_event_id`, więc orkiestrator może śledzić sesję przyrostowo. To kursor na najnowsze zdarzenie sesji dowolnego typu, niezależny od filtra `roles`; nie musi być żadnym ze zwróconych zdarzeń.
+- `before` przyjmuje `event_id` albo datę lub czas ISO i czyta wstecz; `older_before` w wyniku podaje, skąd cofać się dalej, i jest pomijane, gdy odczyt doszedł do początku sesji.
 - `max_chars` jest twardym limitem łącznej długości tekstów. Zawsze wraca co najmniej jeden wpis; gdy sam jest za długi, tekst jest przycięty i oznaczony `cut: true`.
 - Przy niepełnej historii wynik zawiera pole `warning`.
 - `format: "text"` zwraca zwykły zapis rozmowy z liniami `[USER czas]`, `[ASSISTANT czas]`, bez zdarzeń narzędzi.
@@ -292,13 +292,11 @@ Testy wykonuje się przez mostek `remote-devices`, z rozmowy w aplikacji Claude.
 - [ ] `glab ci trigger qa_aoa_deploy` w komponencie z GitLaba przechodzi bez pytania.
 - [ ] `read_session` w formacie JSON z `since_event_id` oddaje kolejne zdarzenia bez powtórek i braków. Pokryte testami jednostkowymi; niesprawdzone przez mostek.
 - [ ] `read_session` na sesji zawierającej token `glpat-...` zwraca go zamaskowany. Pokryte testami jednostkowymi; na żywo potwierdzone tylko maskowanie haseł.
-- [ ] Przejście sesji w `waiting_permission` wywołuje powiadomienie systemowe na Macu.
 
 ## Do zrobienia
 
 | Co | Kto | Uwagi |
 | --- | --- | --- |
-| powiadomienia systemowe na Macu | cc-tap | wymagają procesu działającego stale w tle; dziś cc-tap żyje tylko podczas rozmowy |
 | osobny token GitLaba dla sesji i chronione środowisko produkcyjne | Peter | jedyna twarda granica dla produkcji |
 | test hooka na prawdziwym pipeline | Peter i orkiestrator | w sesji pracującej na komponencie z GitLaba |
 | zamknięcie sześciu sesji testowych w `~/workspace/simple-rag` | Peter | `claude stop`; cc-tap celowo nie zamyka sesji |
@@ -324,4 +322,4 @@ Testy wykonuje się przez mostek `remote-devices`, z rozmowy w aplikacji Claude.
 | pochodzenie wiadomości | oznaczenie przez cc-tap | oznacza platforma; prefiks cc-tap jest etykietą |
 | audyt | wywołania zmieniające stan | także odmowy, decyzje hooka i wynik tury z blokadą |
 | `read_session` | JSON z `since_event_id` | zrobione; doszły `before`, rola `tool` w jednej linii i format tekstowy |
-| powiadomienia na Macu | w zakresie | niezrobione |
+| powiadomienia na Macu | własne powiadomienia cc-tap | poza zakresem; na start wystarczają powiadomienia Claude |

@@ -169,6 +169,32 @@ def _outcome(events: list[dict], tools: list[str]) -> dict:
 _DENIED_RESULT_RE = re.compile(r"(?i)permission\b.{0,80}\bdenied|\bdenied by\b|\bblocked by\b|was blocked")
 
 
+def tool_outcomes(events: list[dict]) -> dict[str, str]:
+    """How each tool call ended, by tool_use id: ok, error, blocked (rule or hook) or denied (user)."""
+    refused_by_user = set()
+    for event in events:
+        if event.get("type") == "control_response":
+            answer = (event.get("response") or {}).get("response")
+            if isinstance(answer, dict) and answer.get("behavior") == "deny":
+                refused_by_user.add(str(answer.get("toolUseID") or answer.get("tool_use_id") or ""))
+    outcomes: dict[str, str] = {}
+    for event in events:
+        content = (event.get("message") or {}).get("content", [])
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            inner = block.get("content", "")
+            text = inner if isinstance(inner, str) else json.dumps(inner, default=str, ensure_ascii=False)
+            tool_id = str(block.get("tool_use_id"))
+            if tool_id in refused_by_user or "user doesn't want to proceed" in text:
+                outcomes[tool_id] = "denied"
+            elif _DENIED_RESULT_RE.search(text):
+                outcomes[tool_id] = "blocked"
+            else:
+                outcomes[tool_id] = "error" if block.get("is_error") else "ok"
+    return outcomes
+
+
 def _short(text: str, limit: int = 300) -> str:
     """Text cut at a word boundary, without the prefix Claude Code puts before a hook's reason."""
     text = re.sub(r"^PreToolUse:\w+ hook error:\s*", "", text.strip())
