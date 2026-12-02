@@ -27,6 +27,11 @@ DEFAULT_CONFIG = {
     # Jobs the guard hook never lets a session run, and jobs it lets through without asking.
     "guard_production_jobs": ["prod_aoa_deploy"],
     "guard_allowed_jobs": ["qa_aoa_deploy", "stg_aoa_deploy"],
+    # Longest wait of one tool call. The bridge cuts calls off at about 140 s; staying below it
+    # lets cc-tap return its own result instead of an error that says nothing.
+    "max_wait_s": 110,
+    # How long a sent message may go unnoticed before the session is taken to have no process.
+    "pickup_timeout_s": 25,
     # Pass --remote-control to started sessions; without Remote Control cc-tap cannot see them.
     "start_with_remote_control": True,
 }
@@ -275,6 +280,165 @@ def _joined(texts: list[str]) -> str:
     return text if len(text) <= RESPONSE_MAX_CHARS else "… " + text[-(RESPONSE_MAX_CHARS - 2) :]
 
 
+WORKER_EVENT_TYPES = ("assistant", "system", "result")
+# After a turn ends with background tasks, and those finish without starting a new turn,
+# wait this long for one before calling the session idle.
+AFTER_TASKS_GRACE_S = 12.0
+
+
+def is_typed_message(event: dict) -> bool:
+    """Whether an event is a message someone typed (not a tool result or an interrupt marker)."""
+    if event.get("type") != "user":
+        return False
+    content = (event.get("message") or {}).get("content", "")
+    if isinstance(content, str):
+        return bool(content.strip()) and not content.strip().startswith("[Request interrupted")
+    return any(isinstance(b, dict) and b.get("type") == "text" for b in content)
+
+
+def background_tasks(event: dict) -> list[dict] | None:
+    """The session's running background tasks, if this event states them (else None).
+
+    Tasks marked ambient (such as a watcher for an artifact) run for the life of the
+    session and say nothing about whether a turn is still in progress.
+    """
+    if event.get("type") != "system" or event.get("subtype") != "background_tasks_changed":
+        return None
+    return [t for t in event.get("tasks") or [] if isinstance(t, dict) and not t.get("ambient")]
+
+
+def from_worker(event: dict) -> bool:
+    """Whether an event was produced by the session's own process (a sign that it is running)."""
+    kind = event.get("type")
+    if kind in WORKER_EVENT_TYPES:
+        return True
+    if kind == "user":
+        return not is_typed_message(event)  # tool results come from the worker
+    return kind == "control_request" and (event.get("request") or {}).get("subtype") == "can_use_tool"
+
+
+def _task_names(tasks: list[dict]) -> list[str]:
+    return [str(t.get("description") or t.get("task_id") or "?")[:120] for t in tasks]
+
+
+class TurnWatcher:
+    """Follows one session's events and tells when its turn is over or it waits for the user.
+
+    A turn that ends while the session still has background tasks is not over: the session
+    resumes by itself when a task finishes, so the watcher keeps going until a turn ends with
+    no task left, or the tasks finish and nothing follows.
+    """
+
+    def __init__(
+        self,
+        cursor: str,
+        initial_events: list[dict] | None = None,
+        stop_on_pending: bool = True,
+        grace_s: float = 4.0,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.cursor = cursor
+        self.seen = {cursor}
+        self.stop_on_pending = stop_on_pending
+        self.grace_s = grace_s
+        self.clock = clock
+        self.events: list[dict] = []
+        self.texts: list[str] = []
+        self.tools: list[str] = []
+        self.tasks: list[dict] = []
+        self.activity = False
+        self.waiting_since: float | None = None
+        self.ended_with_tasks: dict | None = None
+        self.tasks_done_at: float | None = None
+        self.done: dict | None = None
+        for event in initial_events or []:
+            self._take(event)
+
+    def _final(self, event: dict) -> dict:
+        status = "error" if event.get("is_error") else "idle"
+        return {"status": status, "response": _joined(self.texts), **_outcome(self.events, self.tools)}
+
+    def _take(self, event: dict) -> None:
+        if self.done:
+            return
+        self.events.append(event)
+        if from_worker(event):
+            self.activity = True
+        stated = background_tasks(event)
+        if stated is not None:
+            self.tasks = stated
+            if not stated and self.ended_with_tasks is not None:
+                self.tasks_done_at = self.clock()
+        text = _assistant_text(event)
+        if text:
+            self.texts.append(text)
+        self.tools.extend(_tools_used(event))
+        if event.get("type") == "assistant" and self.ended_with_tasks is not None:
+            # The session resumed after a background task: a new turn is under way.
+            self.ended_with_tasks, self.tasks_done_at = None, None
+        if event.get("type") == "result":
+            if self.tasks:
+                self.ended_with_tasks = event
+            else:
+                self.done = self._final(event)
+
+    def feed(self, events: list[dict]) -> None:
+        for event in events:
+            if event.get("uuid") in self.seen:
+                continue
+            self.seen.add(event.get("uuid"))
+            self.cursor = event.get("uuid") or self.cursor
+            self._take(event)
+
+    def poll(self, client, session_id: str) -> dict | None:
+        """Read the session's new events; the turn's result once it is over, else None."""
+        more = True
+        while more and not self.done:
+            page = client.get_events_page(session_id, {"after_id": self.cursor} if self.cursor else None)
+            before = len(self.events)
+            self.feed(page.get("data", []))
+            more = bool(page.get("has_more")) and len(self.events) > before
+        if self.done:
+            return self.done
+        waited = self.clock() - self.tasks_done_at if self.tasks_done_at is not None else 0
+        if self.ended_with_tasks is not None and waited >= AFTER_TASKS_GRACE_S:
+            self.done = self._final(self.ended_with_tasks)
+            return self.done
+        waiting = unanswered_requests(self.events) if self.stop_on_pending else []
+        if not waiting:
+            self.waiting_since = None
+        elif self.waiting_since is None:
+            self.waiting_since = self.clock()
+        elif self.clock() - self.waiting_since >= self.grace_s:
+            pending = describe_pending(waiting[0])
+            self.done = {
+                "status": f"waiting_{pending['kind']}",
+                "pending": pending,
+                "response_so_far": _joined(self.texts),
+                **_outcome(self.events, self.tools),
+            }
+        return self.done
+
+    def unfinished(self) -> dict:
+        """What is known when the wait is given up before the turn ended."""
+        out = {
+            "status": "running",
+            "timed_out": True,
+            "response_so_far": _joined(self.texts),
+            **_outcome(self.events, self.tools),
+        }
+        still_waiting = unanswered_requests(self.events)
+        if still_waiting:
+            pending = describe_pending(still_waiting[0])
+            out.update({"status": f"waiting_{pending['kind']}", "pending": pending})
+        if self.tasks:
+            out["background_tasks"] = _task_names(self.tasks)
+        if not self.activity:
+            # Nothing came from the session's process at all: it is probably not running.
+            out["no_worker_activity"] = True
+        return out
+
+
 def wait_for_reply(
     client,
     session_id: str,
@@ -286,84 +450,94 @@ def wait_for_reply(
     clock: Callable[[], float] = time.monotonic,
     initial_events: list[dict] | None = None,
     stop_on_pending: bool = True,
+    pickup_timeout_s: float | None = None,
 ) -> dict:
     """Follow a session from `cursor` until its turn ends, it waits for the user, or time runs out.
 
     A tool request counts as waiting only after it has stayed unanswered for `grace_s`:
     requests allowed automatically are answered within moments. `initial_events` are events
     of the current turn that were already read; with `stop_on_pending` false a request
-    waiting for the user does not end the wait.
+    waiting for the user does not end the wait. With `pickup_timeout_s`, the wait is given
+    up early if the session's process shows no sign of life within that time.
     """
-    deadline = clock() + timeout_s
-    seen = {cursor}
-    events: list[dict] = []
-    texts: list[str] = []
-    tools: list[str] = []
-
-    def take(event: dict) -> dict | None:
-        events.append(event)
-        text = _assistant_text(event)
-        if text:
-            texts.append(text)
-        tools.extend(_tools_used(event))
-        if event.get("type") == "result":
-            status = "error" if event.get("is_error") else "idle"
-            return {"status": status, "response": _joined(texts), **_outcome(events, tools)}
-        return None
-
-    for event in initial_events or []:
-        done = take(event)
-        if done:
-            return done
-    waiting_since: float | None = None
+    watcher = TurnWatcher(cursor, initial_events, stop_on_pending, grace_s, clock)
+    if watcher.done:
+        return watcher.done
+    started = clock()
+    deadline = started + timeout_s
     while clock() < deadline:
         sleep(poll_s)
-        more = True
-        while more:
-            page = client.get_events_page(session_id, {"after_id": cursor} if cursor else None)
-            fresh = [e for e in page.get("data", []) if e.get("uuid") not in seen]
-            more = bool(page.get("has_more")) and bool(fresh)
-            for event in fresh:
-                seen.add(event.get("uuid"))
-                cursor = event.get("uuid") or cursor
-                done = take(event)
-                if done:
-                    return done
-        waiting = unanswered_requests(events) if stop_on_pending else []
-        if not waiting:
-            waiting_since = None
-        elif waiting_since is None:
-            waiting_since = clock()
-        elif clock() - waiting_since >= grace_s:
-            pending = describe_pending(waiting[0])
-            return {
-                "status": f"waiting_{pending['kind']}",
-                "pending": pending,
-                "response_so_far": _joined(texts),
-                **_outcome(events, tools),
-            }
-    out = {
-        "status": "running",
-        "timed_out": True,
-        "response_so_far": _joined(texts),
-        **_outcome(events, tools),
-    }
-    still_waiting = unanswered_requests(events)
-    if still_waiting:
-        pending = describe_pending(still_waiting[0])
-        out.update({"status": f"waiting_{pending['kind']}", "pending": pending})
-    return out
+        done = watcher.poll(client, session_id)
+        if done:
+            return done
+        if pickup_timeout_s is not None and not watcher.activity and clock() - started >= pickup_timeout_s:
+            break
+    return watcher.unfinished()
+
+
+def wait_for_any(
+    client,
+    watchers: dict[str, TurnWatcher],
+    timeout_s: float,
+    poll_s: float = 2.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[str | None, dict | None]:
+    """Wait until the first of several sessions ends its turn or starts waiting for the user."""
+    for session_id, watcher in watchers.items():
+        if watcher.done:
+            return session_id, watcher.done
+    deadline = clock() + timeout_s
+    while clock() < deadline:
+        sleep(poll_s)
+        for session_id, watcher in watchers.items():
+            done = watcher.poll(client, session_id)
+            if done:
+                return session_id, done
+    return None, None
+
+
+_MR_URL_RE = re.compile(r"https?://[^\s\"'<>)\]]+?/(?:-/merge_requests|pull)/\d+")
+
+
+def observe(events: list[dict]) -> dict:
+    """Facts about a session read from a stretch of its events, newest winning.
+
+    Only keys that the events actually establish are returned, so the result can be merged
+    over what was observed earlier.
+    """
+    seen: dict = {}
+    published: list[str] = []
+    mentioned: list[str] = []
+    for event in events:
+        kind = event.get("type")
+        if kind == "system" and event.get("permissionMode"):
+            seen["permission_mode"] = event["permissionMode"]
+        stated = background_tasks(event)
+        if stated is not None:
+            seen["background_tasks"] = _task_names(stated)
+        if is_typed_message(event):
+            seen["last_user_at"] = event.get("created_at")
+        text = _assistant_text(event)
+        if text.strip():
+            seen["last_assistant_at"] = event.get("created_at")
+            seen["preview"] = " ".join(text.split())[: model.PREVIEW_CHARS]
+            mentioned.extend(_MR_URL_RE.findall(text))
+        if "code_change" in str(kind) or "code_change" in str(event.get("subtype")):
+            published.extend(_MR_URL_RE.findall(json.dumps(event, default=str)))
+        if kind in ("user", "assistant", "result"):
+            seen["turn_open"] = kind != "result"
+    # Links the session itself published are certain; links it merely mentioned are a fallback.
+    urls = list(dict.fromkeys(published or mentioned))
+    if urls:
+        seen["mr_urls"] = urls
+    return seen
 
 
 def current_turn(events: list[dict]) -> list[dict]:
     """The events after the newest message a person or the orchestrator typed."""
     for index in range(len(events) - 1, -1, -1):
-        event = events[index]
-        content = (event.get("message") or {}).get("content", "")
-        typed = isinstance(content, str) or any(
-            isinstance(b, dict) and b.get("type") == "text" for b in content
-        )
-        if event.get("type") == "user" and typed:
+        if is_typed_message(events[index]):
             return events[index + 1 :]
     return events
 

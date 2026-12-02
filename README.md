@@ -65,6 +65,7 @@ Add to `claude_desktop_config.json`:
 | `read_session` | Conversation as JSON events (`event_id`, `role`, `text`, `ts`); `since_event_id` follows a session incrementally, `before` reaches older parts, `roles` selects user/assistant/tool/interrupted/error, `max_chars` bounds the size |
 | `send_message` | Send a message; with `wait` returns the reply, or `waiting_permission` / `waiting_question` with `pending`. Refuses a running session unless `queue` is set |
 | `wait_session` | Wait for the current turn to end without sending anything; reports denied requests and blocked tool calls |
+| `wait_any` | Wait for the first of several sessions to end its turn or start waiting for the user |
 | `interrupt_session` | Ask a session to stop its current turn (experimental) |
 | `start_session` | Start a background Claude Code session with Remote Control in an allowed directory |
 | `get_session_events`, `list_sessions_raw`, `probe_events` | Diagnostics: raw events and raw API objects |
@@ -86,7 +87,9 @@ Optional `~/.cc-tap/config.json`:
   "allow_auto_mode": false,
   "sender_tag": "[orchestrator]",
   "claude_bin": "claude",
-  "start_with_remote_control": true
+  "start_with_remote_control": true,
+  "max_wait_s": 110,
+  "pickup_timeout_s": 25
 }
 ```
 

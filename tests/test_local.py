@@ -258,3 +258,72 @@ def test_link_many_gives_up_on_sessions_whose_events_cannot_be_read(root, stores
     api.calls.clear()
     assert local.link_many(api, sessions, *stores, root)[1] == 0
     assert api.calls == []
+
+
+def make_repo(path, branch="main"):
+    (path / ".git").mkdir(parents=True)
+    (path / ".git" / "HEAD").write_text(f"ref: refs/heads/{branch}\n")
+    return path
+
+
+def make_worktree(main, path, branch):
+    admin = main / ".git" / "worktrees" / path.name
+    admin.mkdir(parents=True)
+    (admin / "HEAD").write_text(f"ref: refs/heads/{branch}\n")
+    path.mkdir(parents=True)
+    (path / ".git").write_text(f"gitdir: {admin}\n")
+    return path
+
+
+def bash(command):
+    block = {"type": "tool_use", "name": "Bash", "input": {"command": command}}
+    return {"type": "assistant", "message": {"content": [block]}}
+
+
+def edit(file_path):
+    block = {"type": "tool_use", "name": "Edit", "input": {"file_path": file_path}}
+    return {"type": "assistant", "message": {"content": [block]}}
+
+
+def test_git_info_for_a_checkout_a_worktree_and_a_plain_folder(tmp_path):
+    main = make_repo(tmp_path / "brainstorm", "main")
+    linked = make_worktree(main, main / ".worktrees" / "PC-1001", "fix/PC-1001")
+    (main / "app").mkdir()
+    assert local.git_info(str(main / "app")) == {"path": str(main), "branch": "main", "worktree": False}
+    assert local.git_info(str(linked)) == {"path": str(linked), "branch": "fix/PC-1001", "worktree": True}
+    assert local.git_info(str(tmp_path)) is None
+    (main / ".git" / "HEAD").write_text("8001e31aa\n")
+    assert local.git_info(str(main))["branch"] == "HEAD"
+
+
+def test_session_in_an_umbrella_folder_reports_the_repository_it_edits(root, tmp_path):
+    infra = make_repo(tmp_path / "infra", "docs/plan")
+    brainstorm = make_repo(tmp_path / "infra" / "brainstorm", "main")
+    linked = make_worktree(brainstorm, brainstorm / ".worktrees" / "PC-1001", "fix/PC-1001")
+    lines = [
+        {"type": "user", "cwd": str(infra), "gitBranch": "docs/plan"},
+        bash(f"cd {brainstorm} && git fetch origin"),
+        edit(str(linked / "app" / "chat.py")),
+        bash(f"cd {brainstorm} && glab ci status"),
+    ]
+    path = write(root, ENCODED, LOCAL_ID, [json.dumps(entry) for entry in lines])
+    info = read_local_info(path)
+    assert info["cwd"] == str(infra)
+    assert info["repo"] == str(linked)
+    assert info["branch"] == "fix/PC-1001"
+    assert info["worktree"] == str(linked)
+    assert [(r["path"], r["branch"], r["worktree"], r["edited"]) for r in info["repos"]] == [
+        (str(brainstorm), "main", False, False),
+        (str(linked), "fix/PC-1001", True, True),
+        (str(infra), "docs/plan", False, False),
+    ]
+
+
+def test_session_that_only_reads_reports_the_repository_it_last_used(root, tmp_path):
+    infra = make_repo(tmp_path / "infra", "docs/plan")
+    brainstorm = make_repo(tmp_path / "infra" / "brainstorm", "main")
+    lines = [{"type": "user", "cwd": str(infra)}, bash(f'cd "{brainstorm}" && git log -3')]
+    info = read_local_info(write(root, ENCODED, LOCAL_ID, [json.dumps(entry) for entry in lines]))
+    assert info["repo"] == str(brainstorm)
+    assert info["branch"] == "main"
+    assert info["worktree"] is None

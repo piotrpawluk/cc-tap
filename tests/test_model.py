@@ -29,12 +29,17 @@ def raw(**over):
         ({"session_status": "running"}, "running"),
         ({"status_bucket": "working"}, "running"),
         ({"status_bucket": "failed"}, "error"),
-        ({"status_bucket": "blocked"}, "waiting_permission"),
-        ({"session_status": "requires_action"}, "waiting_permission"),
+        ({"status_bucket": "blocked"}, "waiting_question"),
+        ({"session_status": "requires_action"}, "waiting_question"),
+        (
+            {"session_status": "SESSION_STATUS_IDLE", "status_bucket": "SESSION_STATUS_BUCKET_BLOCKED"},
+            "waiting_question",
+        ),
         ({"external_metadata": {"pending_action": {"tool_name": "AskUserQuestion"}}}, "waiting_question"),
         ({"external_metadata": {"pending_action": {"display_tool_name": "Bash"}}}, "waiting_permission"),
         ({"connection_status": "disconnected"}, "offline"),
-        ({"session_status": "archived"}, "offline"),
+        ({"session_status": "archived"}, "archived"),
+        ({"session_status": "SESSION_STATUS_ARCHIVED"}, "archived"),
         ({"session_status": "archived", "environment_kind": "anthropic_cloud"}, "archived"),
         ({"connection_status": "disconnected", "environment_kind": "anthropic_cloud"}, "idle"),
     ],
@@ -67,7 +72,7 @@ def test_pending_shows_the_command_from_the_session_list():
 def test_pending_without_details_falls_back_to_the_summary():
     session = raw(status_bucket="blocked", post_turn_summary={"needs_action": "Approve deploy to QA"})
     assert model.pending(session) == {
-        "kind": "permission",
+        "kind": "question",
         "text": "Approve deploy to QA",
         "request_id": None,
     }
@@ -127,6 +132,7 @@ def test_build_combines_api_transcript_and_meta():
         "jira_key": "PC-1021",
         "stage": "dev",
         "mr_url": "https://gitlab/x/-/merge_requests/1",
+        "mr_urls": ["https://gitlab/x/-/merge_requests/1"],
         "started_by": None,
     }
 
@@ -151,3 +157,71 @@ def test_meta_store_and_audit(tmp_path):
     assert entry["sid"] == "session_01A"
     assert entry["result"] == "ok"
     assert entry["ts"].endswith("Z")
+
+
+def test_prose_ask_is_a_question_and_clears_once_answered():
+    session = raw(
+        status_bucket="blocked",
+        post_turn_summary={"needs_action": "merge brainstorm!200, then say the word"},
+        external_metadata={"turn": {"ended_at": 1796236118879}},
+    )
+    waiting = model.pending(session)
+    assert waiting["kind"] == "question"
+    assert waiting["request_id"] is None
+    assert model.status(session) == "waiting_question"
+    ended = model.epoch(1796236118879)
+    answered = {"last_user_at": model._iso(ended + 600)}
+    assert model.pending(session, answered) is None
+    assert model.status(session, answered) == "idle"
+    assert model.status(session, {"last_user_at": model._iso(ended - 600)}) == "waiting_question"
+
+
+def test_unanswered_send_marks_the_session_offline_until_it_acts_again():
+    unanswered = {"unanswered_send_at": "2026-12-02T17:26:00Z"}
+    session = raw(updated_at="2026-12-02T17:11:00Z")
+    assert model.status(session, unanswered) == "offline"
+    assert model.build(session, None, {"observed": unanswered})["worker_alive"] is False
+    assert model.status(raw(updated_at="2026-12-02T19:25:00Z"), unanswered) == "idle"
+
+
+def test_background_tasks_keep_an_idle_session_running():
+    assert model.status(raw(), {"background_tasks": ["Wait for the QA deploy job"]}) == "running"
+    assert model.status(raw(), {"background_tasks": []}) == "idle"
+
+
+def test_build_exposes_liveness_permission_mode_repos_and_observed_facts():
+    urls = ["https://gitlab.com/g/p/-/merge_requests/199", "https://gitlab.com/g/p/-/merge_requests/200"]
+    observed = {
+        "permission_mode": "bypassPermissions",
+        "last_assistant_at": "2026-12-02T18:48:40Z",
+        "preview": "The PC-1001 fix is deployed to QA",
+        "mr_urls": urls,
+    }
+    local = {
+        "cwd": "/w/infra",
+        "repo": "/w/infra/brainstorm",
+        "branch": "fix/PC-1001",
+        "repos": [{"path": "/w/x"}],
+    }
+    out = model.build(raw(), local, {"observed": observed})
+    assert out["worker_alive"] is True
+    assert out["permission_mode"] == "bypassPermissions"
+    assert out["last_assistant_at"] == "2026-12-02T18:48:40Z"
+    assert out["last_message_preview"] == "The PC-1001 fix is deployed to QA"
+    assert out["repo"] == "/w/infra/brainstorm"
+    assert out["repos"] == [{"path": "/w/x"}]
+    assert out["meta"]["mr_urls"] == urls
+    assert out["meta"]["mr_url"] == urls[-1]
+
+
+def test_stored_jira_key_is_used_even_when_nothing_derives_it_and_can_be_cleared():
+    assert model.build(raw(title="ambient"), None, {"jira_key": "PC-1021"})["meta"]["jira_key"] == "PC-1021"
+    assert model.build(raw(title="PC-7 thing"), None, {"jira_key": None})["meta"]["jira_key"] is None
+    assert model.build(raw(title="PC-7 thing"), None, {})["meta"]["jira_key"] == "PC-7"
+
+
+def test_merge_observed_accumulates_links():
+    merged = model.merge_observed(
+        {"mr_urls": ["a"], "preview": "old"}, {"mr_urls": ["b", "a"], "preview": "new"}
+    )
+    assert merged == {"mr_urls": ["a", "b"], "preview": "new"}
