@@ -523,3 +523,37 @@ def test_published_links_win_over_mentioned_ones():
     events = [assistant("1", "see https://gitlab.com/g/other/-/merge_requests/7"), published]
     assert control.observe(events)["mr_urls"] == [url]
     assert control.observe([{"type": "result"}]) == {"turn_open": False}
+
+
+def test_session_that_is_working_without_events_is_not_given_up():
+    ticks = iter(range(10_000))
+    stream = Stream([[] for _ in range(30)] + [[assistant("1", "a very long essay"), result("2")]])
+    out = control.wait_for_reply(
+        stream,
+        SID,
+        "c0",
+        500,
+        sleep=lambda s: None,
+        clock=lambda: next(ticks),
+        pickup_timeout_s=10,
+        is_working=lambda: True,
+    )
+    assert out["status"] == "idle"
+    assert out["response"] == "a very long essay"
+
+
+def test_published_change_gives_the_link_and_the_branch():
+    event = {
+        "type": "system",
+        "subtype": "code_change_published",
+        "action": "created",
+        "provider": "gitlab",
+        "repo": "drfirst/peerson/brainstorm",
+        "branch": "PC-1001-rx-notice-only-on-prescribe-request",
+        "identifier": "199",
+        "url": "https://gitlab.com/drfirst/peerson/brainstorm/-/merge_requests/199",
+    }
+    seen = control.observe([event])
+    assert seen["mr_urls"] == ["https://gitlab.com/drfirst/peerson/brainstorm/-/merge_requests/199"]
+    assert seen["published_branch"] == "PC-1001-rx-notice-only-on-prescribe-request"
+    assert seen["published_repo"] == "drfirst/peerson/brainstorm"

@@ -225,3 +225,24 @@ def test_merge_observed_accumulates_links():
         {"mr_urls": ["a"], "preview": "old"}, {"mr_urls": ["b", "a"], "preview": "new"}
     )
     assert merged == {"mr_urls": ["a", "b"], "preview": "new"}
+
+
+def test_published_branch_picks_the_repository_reported_as_the_sessions_own():
+    repos = [
+        {"path": "/w/infra", "branch": "docs/plan", "worktree": False, "edited": True},
+        {
+            "path": "/w/brainstorm/.worktrees/PC-1001",
+            "branch": "PC-1001-rx",
+            "worktree": True,
+            "edited": True,
+        },
+    ]
+    local = {"cwd": "/w/infra", "repo": "/w/infra", "branch": "docs/plan", "worktree": None, "repos": repos}
+    out = model.build(raw(), local, {"observed": {"published_branch": "PC-1001-rx"}})
+    assert out["repo"] == "/w/brainstorm/.worktrees/PC-1001"
+    assert out["branch"] == "PC-1001-rx"
+    assert out["worktree"] == "/w/brainstorm/.worktrees/PC-1001"
+    assert out["cwd"] == "/w/infra"
+    unchanged = model.build(raw(), local, {"observed": {"published_branch": "something-else"}})
+    assert unchanged["repo"] == "/w/infra"
+    assert local["repo"] == "/w/infra"

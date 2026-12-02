@@ -451,6 +451,7 @@ def wait_for_reply(
     initial_events: list[dict] | None = None,
     stop_on_pending: bool = True,
     pickup_timeout_s: float | None = None,
+    is_working: Callable[[], bool] | None = None,
 ) -> dict:
     """Follow a session from `cursor` until its turn ends, it waits for the user, or time runs out.
 
@@ -458,7 +459,9 @@ def wait_for_reply(
     requests allowed automatically are answered within moments. `initial_events` are events
     of the current turn that were already read; with `stop_on_pending` false a request
     waiting for the user does not end the wait. With `pickup_timeout_s`, the wait is given
-    up early if the session's process shows no sign of life within that time.
+    up early if the session shows no sign of life within that time. Events are not enough
+    for that: while a session writes one long answer it emits nothing until the answer is
+    complete, so `is_working` (the session's own status) is asked before giving up.
     """
     watcher = TurnWatcher(cursor, initial_events, stop_on_pending, grace_s, clock)
     if watcher.done:
@@ -471,7 +474,9 @@ def wait_for_reply(
         if done:
             return done
         if pickup_timeout_s is not None and not watcher.activity and clock() - started >= pickup_timeout_s:
-            break
+            if is_working is None or not is_working():
+                break
+            watcher.activity = True
     return watcher.unfinished()
 
 
@@ -524,7 +529,11 @@ def observe(events: list[dict]) -> dict:
             seen["preview"] = " ".join(text.split())[: model.PREVIEW_CHARS]
             mentioned.extend(_MR_URL_RE.findall(text))
         if "code_change" in str(kind) or "code_change" in str(event.get("subtype")):
-            published.extend(_MR_URL_RE.findall(json.dumps(event, default=str)))
+            url = str(event.get("url") or "")
+            published.extend([url] if url else _MR_URL_RE.findall(json.dumps(event, default=str)))
+            if event.get("branch"):
+                seen["published_branch"] = event["branch"]
+                seen["published_repo"] = event.get("repo")
         if kind in ("user", "assistant", "result"):
             seen["turn_open"] = kind != "result"
     # Links the session itself published are certain; links it merely mentioned are a fallback.

@@ -968,3 +968,28 @@ def test_filtered_view_returns_the_session_cursor_and_no_false_older_page(histor
 def test_since_reports_the_newest_event_time(history):
     out = read({"sid": SID, "since_event_id": message(18)["uuid"]})
     assert out["newest_event_at"] == message(20)["created_at"]
+
+
+def test_long_answer_without_events_counts_as_picked_up(v2, monkeypatch):
+    v2.sent = []
+    monkeypatch.setattr(v2, "send_message", lambda sid, msg, mid=None: v2.sent.append(sid), raising=False)
+    monkeypatch.setattr(v2, "send_presence", lambda sid: 20, raising=False)
+    monkeypatch.setattr(v2, "get_events_page", lambda sid, params=None: {"data": []})
+    monkeypatch.setattr(server.time, "sleep", lambda s: None)
+    monkeypatch.setattr(server, "_is_working", lambda sid: True)
+    out = json.loads(text(call("send_message", {"sid": "01A", "text": "write a long essay"})))
+    assert out["status"] == "sent"
+    assert out["picked_up"] is True
+
+
+def test_observing_a_session_reads_back_to_its_last_messages(v2, monkeypatch):
+    asked = {}
+
+    def tail(session_id, want=None, n=50, budget_s=45.0):
+        asked.update(n=n, wants_text=want({"type": "assistant", "message": {"content": "hi"}}))
+        asked["skips_housekeeping"] = not want({"type": "system", "subtype": "init"})
+        return v2.tail_events, v2.tail_info
+
+    monkeypatch.setattr(server, "_tail", tail)
+    json.loads(text(call("get_session", {"sid": "01A"})))
+    assert asked == {"n": 2, "wants_text": True, "skips_housekeeping": True}

@@ -186,25 +186,48 @@ def _paths_used(entry: dict) -> list[tuple[str, bool]]:
 
 
 def repos_used(entries: list[dict]) -> list[dict]:
-    """Git repositories the session worked in, most recently used first.
+    """Git repositories the session worked in, most relevant first.
 
     A session started in an umbrella folder works in the repositories below it, so its own
     cwd says little. This looks at where it changed directory to and which files it edited.
+    Repositories it edited come first, the most recently edited leading; then those it only
+    visited. The cwd itself is on every line of a transcript, so it counts as a visit only
+    once and never outranks a repository the session went into.
     """
     repos: dict[str, dict] = {}
     cache: dict[str, dict | None] = {}
     for order, entry in enumerate(entries):
+        own_cwd = str(entry.get("cwd") or "")
         for path, edited in _paths_used(entry):
             if path not in cache:
                 cache[path] = git_info(path)
             info = cache[path]
             if info is None:
                 continue
-            repo = repos.setdefault(info["path"], {**info, "edited": False})
-            repo["edited"] = repo["edited"] or edited
-            repo["_order"] = order
-    ranked = sorted(repos.values(), key=lambda r: r["_order"], reverse=True)
-    return [{k: v for k, v in repo.items() if k != "_order"} for repo in ranked]
+            repo = repos.setdefault(info["path"], {**info, "edited": False, "_edit": -1, "_visit": -1})
+            if edited:
+                repo["edited"], repo["_edit"] = True, order
+            elif path != own_cwd:
+                repo["_visit"] = order
+    ranked = sorted(repos.values(), key=lambda r: (r["_edit"], r["_visit"]), reverse=True)
+    return [{k: v for k, v in repo.items() if not k.startswith("_")} for repo in ranked]
+
+
+def primary_repo(repos: list[dict], branch_hint: str = "") -> dict | None:
+    """The repository to report as the session's own.
+
+    A repository on the branch the session published a merge request from wins; otherwise
+    an edited worktree (a session given its own worktree does its real work there), then
+    the first of the list.
+    """
+    if branch_hint:
+        for repo in repos:
+            if repo.get("branch") == branch_hint:
+                return repo
+    for repo in repos:
+        if repo.get("edited") and repo.get("worktree"):
+            return repo
+    return repos[0] if repos else None
 
 
 def read_local_info(transcript: Path) -> dict:
@@ -246,7 +269,7 @@ def read_local_info(transcript: Path) -> dict:
             info["branch"] = entry.get("gitBranch") or None
             break
     info["repos"] = repos_used(entries)
-    primary = next((r for r in info["repos"] if r["edited"]), info["repos"][0] if info["repos"] else None)
+    primary = primary_repo(info["repos"])
     if primary:
         info["repo"] = primary["path"]
         info["branch"] = primary["branch"]

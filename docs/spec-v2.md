@@ -90,7 +90,7 @@ Ten sam obiekt zwracają `list_sessions`, `get_session`, `set_meta` i `start_ses
 
 Część pól nie występuje w liście sesji z API i pochodzi ze zdarzeń: `permission_mode` sesji lokalnych, `last_assistant_at`, zapasowy podgląd, `meta.mr_urls` oraz informacja o zadaniach w tle. cc-tap odczytuje je dla sesji z działającym procesem lub aktywnych w ostatnich 48 godzinach, najwyżej kilka na wywołanie, i zapamiętuje. Sesja niezmieniona od poprzedniego odczytu nie jest czytana ponownie.
 
-`repo`, `branch` i `worktree` opisują repozytorium, w którym sesja faktycznie pracuje. Sesja uruchomiona w katalogu zbiorczym, takim jak `infra`, edytuje repozytoria leżące poniżej, więc jej własny `cwd` niewiele mówi. cc-tap bierze z transkryptu katalogi, do których sesja przechodziła, i pliki, które edytowała, a gałąź czyta z plików gita na dysku.
+`repo`, `branch` i `worktree` opisują repozytorium, w którym sesja faktycznie pracuje. Sesja uruchomiona w katalogu zbiorczym, takim jak `infra`, edytuje repozytoria leżące poniżej, więc jej własny `cwd` niewiele mówi. cc-tap bierze z transkryptu katalogi, do których sesja przechodziła, i pliki, które edytowała, a gałąź czyta z plików gita na dysku. Za własne repozytorium sesji uznaje kolejno: to, którego gałąź jest gałęzią opublikowanego merge requesta; edytowany worktree; pierwsze z listy `repos`, w której edytowane repozytoria stoją przed tylko odwiedzanymi.
 
 `pending.text` zaczyna się od tego, co faktycznie ma się wykonać (polecenie, plik albo adres), a dopiero po myślniku podaje opis modelu, np. `Bash: glab ci trigger 4711 — Trigger GitLab CI job`.
 
@@ -104,7 +104,7 @@ Statusy:
 - `offline` - sesja bez podłączonego procesu; nie da się do niej pisać, dopóki Peter jej nie wznowi,
 - `archived` - sesja zarchiwizowana; także wymaga wznowienia.
 
-`archived` i `offline` są osobnymi statusami i oba oznaczają `worker_alive: false`. Sesja staje się `offline` także wtedy, gdy lista z API pokazuje ją jako podłączoną, ale wysłana do niej wiadomość nie doczekała się żadnej reakcji; wraca do zwykłego statusu, gdy znowu coś zrobi.
+`archived` i `offline` są osobnymi statusami i oba oznaczają `worker_alive: false`. `worker_alive: true` znaczy tylko tyle, że API pokazuje sesję jako podłączoną; sesja działająca w tle bywa uśpiona i budzi się po wiadomości. Sesja staje się `offline` także wtedy, gdy lista z API pokazuje ją jako podłączoną, ale wysłana do niej wiadomość nie doczekała się żadnej reakcji; wraca do zwykłego statusu, gdy znowu coś zrobi.
 
 Sesja, która skończyła turę, ale ma działające zadania w tle, ma status `running`: sama wznowi pracę, gdy zadanie się zakończy.
 
@@ -120,7 +120,7 @@ Etapy w `meta.stage`: `analysis`, `spec_ready`, `dev`, `mr_open`, `merged`, `dep
 
 Klucz znaleziony wzorcem jest zapisywany przy pierwszym odczycie, żeby nie zniknął, gdy zmieni się tekst, z którego pochodził (np. streszczenie tury po wznowieniu sesji). `set_meta` z `jira_key: "-"` czyści go trwale.
 
-`meta.mr_urls` to linki do merge requestów zebrane ze zdarzeń sesji: w pierwszej kolejności ze zdarzeń publikacji zmian, a gdy ich brak, z adresów wymienionych w wiadomościach sesji. `meta.mr_url` to wartość ustawiona przez `set_meta`, a bez niej ostatni z zebranych linków.
+`meta.mr_urls` to linki do merge requestów zebrane ze zdarzeń sesji: w pierwszej kolejności ze zdarzeń publikacji zmian (`code_change_published`, które podają adres, repozytorium i gałąź), a gdy ich brak, z adresów wymienionych w wiadomościach sesji. `meta.mr_url` to wartość ustawiona przez `set_meta`, a bez niej ostatni z zebranych linków.
 
 `jira_key` ustawia się jawnie przez `set_meta` albo `start_session`. Gdy go brak, cc-tap szuka wzorca `[A-Z]+-\d+` kolejno w gałęzi, tytule, streszczeniu ostatniej tury i tytułach artefaktów. Zmienna `CC_TAP_JIRA_PROJECTS=PC` zawęża wzorzec do wskazanych projektów.
 
@@ -185,7 +185,7 @@ O tym, czy wywołanie się wykonało, zostało zablokowane czy odrzucone, cc-tap
 Zasady:
 
 - `send_message` do sesji `offline` lub `archived` zwraca błąd `offline`; do sesji `running` zwraca `busy`, chyba że podano `queue: true`.
-- Wiadomość liczy się jako wysłana dopiero wtedy, gdy proces sesji na nią zareaguje. Gdy przez około 25 s nic nie zareaguje, `send_message` zwraca błąd `offline` z `message_id`, `delivered: true` i `picked_up: false`, a sesja jest od tej chwili pokazywana jako `offline`. Wiadomość została zapisana i może się wykonać po wznowieniu sesji, więc przed ponowieniem orkiestrator sprawdza `read_session`.
+- Wiadomość liczy się jako wysłana dopiero wtedy, gdy sesja na nią zareaguje: jej proces wyemituje zdarzenie albo lista sesji pokaże ją w trakcie tury. Same zdarzenia nie wystarczą, bo sesja pisząca jedną długą odpowiedź nie emituje nic, dopóki jej nie skończy; z tego samego powodu `response_so_far` bywa puste aż do końca długiej odpowiedzi. Gdy przez około 25 s nic nie zareaguje, `send_message` zwraca błąd `offline` z `message_id`, `delivered: true` i `picked_up: false`, a sesja jest od tej chwili pokazywana jako `offline`. Wiadomość została zapisana i może się wykonać po wznowieniu sesji, więc przed ponowieniem orkiestrator sprawdza `read_session`.
 - `message_id` to opcjonalny identyfikator UUID nadany przez wywołującego. Ponowienie z tym samym `message_id` nie dostarcza wiadomości drugi raz: jeśli sesja już ją ma, wywołanie tylko czeka na odpowiedź i zwraca `duplicate: true`.
 - Czas oczekiwania jest ograniczony do `max_wait_s` (domyślnie 110 s), poniżej limitu mostka wynoszącego około 140 s. Dłuższe oczekiwanie realizuje się kolejnymi wywołaniami `wait_session`.
 - Tura, która kończy się przy działających zadaniach w tle, nie jest skończona. `send_message` z `wait`, `wait_session` i `wait_any` czekają dalej, aż sesja naprawdę przestanie pracować, a po upływie czasu zwracają `running` z listą zadań.
@@ -333,18 +333,18 @@ Notatka z 2.12.2026 po przeprowadzeniu dwóch zgłoszeń od analizy do scalonego
 
 | # | Problem | Rozwiązanie | Sprawdzone |
 | --- | --- | --- | --- |
-| 1 | `send_message` do sesji bez procesu zwracało `sent`, a potem `running` | wiadomość liczy się po reakcji procesu; bez niej błąd `offline` | testy jednostkowe |
+| 1 | `send_message` do sesji bez procesu zwracało `sent`, a potem `running` | wiadomość liczy się po reakcji sesji; bez niej błąd `offline` | przez mostek dla sesji zarchiwizowanej; pierwsza wersja dawała fałszywe `offline` przy długiej odpowiedzi, poprawka ma tylko testy jednostkowe |
 | 2 | sesja zarchiwizowana lub bez procesu jako `idle` | osobne statusy `archived` i `offline`, pola `worker_alive` i `last_assistant_at` | testy jednostkowe |
 | 3 | `wait_session` zwracało `idle` w czasie zadania w tle | tura z zadaniami w tle nie jest skończona; status `running` | testy na kształcie prawdziwych zdarzeń z sesji PC-1001 |
-| 4 | mostek przerwał oczekiwanie po 140 s | limit `max_wait_s`; `message_id` chroni przed podwójnym dostarczeniem | testy jednostkowe |
+| 4 | mostek przerwał oczekiwanie po 140 s | limit `max_wait_s`; `message_id` chroni przed podwójnym dostarczeniem | przez mostek: `timeout_capped_to: 110`; `message_id` tylko w testach jednostkowych |
 | 5 | `jira_key` zniknął po wznowieniu sesji | klucz znaleziony wzorcem jest zapisywany | testy jednostkowe |
-| 6 | brak linków MR w obiekcie sesji | `meta.mr_urls` ze zdarzeń | testy jednostkowe; kształtu zdarzenia publikacji zmian nie widziałem |
+| 6 | brak linków MR w obiekcie sesji | `meta.mr_urls` ze zdarzeń | przez mostek: link MR !199 w PC-1001; test na prawdziwym zdarzeniu `code_change_published` |
 | 7 | prośba zwykłym tekstem jako `waiting_permission`, status nie znikał po odpowiedzi | taka prośba to `waiting_question`; znika po odpowiedzi | testy na danych sesji "ambient" |
-| 8 | każda sesja z `infra` z tą samą gałęzią i bez worktree | `repo`, `branch`, `worktree` i `repos[]` z faktycznie używanych repozytoriów | testy jednostkowe na układzie katalogów jak w PC-1001 |
+| 8 | każda sesja z `infra` z tą samą gałęzią i bez worktree | `repo`, `branch`, `worktree` i `repos[]` z faktycznie używanych repozytoriów | przez mostek: `repos[]` poprawne; wybór repozytorium głównego dla PC-1001 był błędny, poprawka ma tylko testy jednostkowe |
 | 9 | zamaskowany skrót commita i tag obrazu | hasło w tekście swobodnym tylko w linii ze słowem-wskazówką | test na treści raportu z PC-1001 |
-| 10 | tryb `bypassPermissions` widoczny tylko w surowych zdarzeniach | `permission_mode` w obiekcie sesji, flaga `bypass` na tablicy | testy jednostkowe |
-| 11 | pusty `last_message_preview` dla sesji orkiestratora | zapasowy podgląd z ostatniej wiadomości sesji | testy jednostkowe |
-| 12 | orkiestrator odpytuje sesje pojedynczo | `wait_any` | testy jednostkowe |
+| 10 | tryb `bypassPermissions` widoczny tylko w surowych zdarzeniach | `permission_mode` w obiekcie sesji, flaga `bypass` na tablicy | przez mostek |
+| 11 | pusty `last_message_preview` dla sesji orkiestratora | zapasowy podgląd z ostatniej wiadomości sesji | przez mostek nadal pusty; poprawka (odczyt wstecz do ostatniej wiadomości) ma tylko testy jednostkowe |
+| 12 | orkiestrator odpytuje sesje pojedynczo | `wait_any` | przez mostek |
 
 ## Do zrobienia
 

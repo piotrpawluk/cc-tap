@@ -200,9 +200,20 @@ def build(raw: dict, local: dict | None, meta: dict | None) -> dict:
     `meta` is what cc-tap stores for the session; its 'observed' entry holds facts read from
     the session's events (see control.observe), which the session list does not carry.
     """
-    local = local or {}
+    local = dict(local or {})
     meta = meta or {}
     observed = meta.get("observed") if isinstance(meta.get("observed"), dict) else {}
+    # The branch a merge request was published from names the repository the session works in
+    # more surely than where it happened to edit files.
+    published = next(
+        (r for r in local.get("repos") or [] if r.get("branch") == observed.get("published_branch")), None
+    )
+    if published and observed.get("published_branch"):
+        local.update(
+            repo=published["path"],
+            branch=published["branch"],
+            worktree=published["path"] if published.get("worktree") else None,
+        )
     ext = raw.get("external_metadata") or {}
     summary = _summary(raw)
     artifacts = " ".join(str(a.get("title", "")) for a in ext.get("artifacts") or [] if isinstance(a, dict))

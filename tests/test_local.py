@@ -313,8 +313,8 @@ def test_session_in_an_umbrella_folder_reports_the_repository_it_edits(root, tmp
     assert info["branch"] == "fix/PC-1001"
     assert info["worktree"] == str(linked)
     assert [(r["path"], r["branch"], r["worktree"], r["edited"]) for r in info["repos"]] == [
-        (str(brainstorm), "main", False, False),
         (str(linked), "fix/PC-1001", True, True),
+        (str(brainstorm), "main", False, False),
         (str(infra), "docs/plan", False, False),
     ]
 
@@ -327,3 +327,30 @@ def test_session_that_only_reads_reports_the_repository_it_last_used(root, tmp_p
     assert info["repo"] == str(brainstorm)
     assert info["branch"] == "main"
     assert info["worktree"] is None
+
+
+def test_edited_worktree_wins_over_an_edited_umbrella_folder(root, tmp_path):
+    infra = make_repo(tmp_path / "infra", "docs/plan")
+    brainstorm = make_repo(tmp_path / "infra" / "brainstorm", "main")
+    linked = make_worktree(brainstorm, brainstorm / ".worktrees" / "PC-1001", "PC-1001-rx-notice")
+    lines = [
+        {"type": "user", "cwd": str(infra)},
+        edit(str(linked / "app" / "chat.py")),
+        edit(str(infra / "docs" / "notes.md")),
+        {"type": "user", "cwd": str(infra)},
+    ]
+    info = read_local_info(write(root, ENCODED, LOCAL_ID, [json.dumps(entry) for entry in lines]))
+    assert [r["path"] for r in info["repos"]] == [str(infra), str(linked)]
+    assert info["repo"] == str(linked)
+    assert info["branch"] == "PC-1001-rx-notice"
+    assert info["worktree"] == str(linked)
+
+
+def test_primary_repo_follows_the_published_branch():
+    repos = [
+        {"path": "/w/infra", "branch": "docs/plan", "worktree": False, "edited": True},
+        {"path": "/w/brainstorm", "branch": "PC-1001-rx-notice", "worktree": False, "edited": False},
+    ]
+    assert local.primary_repo(repos, "PC-1001-rx-notice")["path"] == "/w/brainstorm"
+    assert local.primary_repo(repos)["path"] == "/w/infra"
+    assert local.primary_repo([]) is None

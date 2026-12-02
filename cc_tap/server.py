@@ -314,7 +314,10 @@ def _remember(session_id: str, facts: dict) -> dict:
 
 def _observe_session(session_id: str, as_of: str = "", budget_s: float = 20.0) -> dict | None:
     """Read the recent events of a session and remember what they show; None if not caught up."""
-    events, info = _tail(session_id, n=1, budget_s=budget_s)
+    # Read far enough back to include the session's last messages: after the first read only
+    # the events that arrived since are returned, which may be a single housekeeping event.
+    spoke = lambda e: bool(control._assistant_text(e).strip())  # noqa: E731
+    events, info = _tail(session_id, want=spoke, n=2, budget_s=budget_s)
     if not info["complete"]:
         return None
     return _remember(session_id, {**control.observe(events), "as_of": as_of})
@@ -978,15 +981,25 @@ def _no_worker(full_id: str, message_id: str, waited_s: float) -> ToolError:
     )
 
 
+def _is_working(full_id: str) -> bool:
+    """Whether the session list shows the session in the middle of a turn."""
+    raw = _with_retry(lambda c: c.get_session(full_id))
+    return model._state(raw, "session_status") == "running" or model._state(raw, "status_bucket") == "working"
+
+
 def _picked_up(client, full_id: str, cursor: str, timeout_s: float) -> bool:
-    """Whether the session's process shows a sign of life after a message was sent."""
+    """Whether the session shows a sign of life after a message was sent.
+
+    Either its process emits an event, or the session list shows it working. Events alone
+    are not enough: a session writing one long answer emits nothing until it is complete.
+    """
     deadline = time.monotonic() + timeout_s
     seen = {cursor}
     while time.monotonic() < deadline:
         time.sleep(1.5)
         page = client.get_events_page(full_id, {"after_id": cursor} if cursor else None)
         fresh = [e for e in page.get("data", []) if e.get("uuid") not in seen]
-        if any(control.from_worker(e) for e in fresh):
+        if any(control.from_worker(e) for e in fresh) or _is_working(full_id):
             return True
         seen.update(e.get("uuid") for e in fresh)
         cursor = fresh[-1].get("uuid") or cursor if fresh else cursor
@@ -1070,7 +1083,9 @@ def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool, 
         _remember(full_id, {"unanswered_send_at": None, "last_user_at": model._iso(time.time())})
         return _dumps({"message_id": message_id, "status": "sent", "picked_up": True})
 
-    result = control.wait_for_reply(client, full_id, cursor, wait_s, pickup_timeout_s=pickup_s)
+    result = control.wait_for_reply(
+        client, full_id, cursor, wait_s, pickup_timeout_s=pickup_s, is_working=lambda: _is_working(full_id)
+    )
     if result.get("no_worker_activity"):
         raise _no_worker(full_id, message_id, pickup_s)
     _remember(full_id, {"unanswered_send_at": None})
