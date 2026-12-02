@@ -54,8 +54,8 @@ _EMAIL_PAIR_RE = re.compile(r"([\w.+-]+@[\w-]+(?:\.[\w-]+)+)(\s*[/|:]\s*)([^\s/|
 _CREDS_HINT_RE = re.compile(r"(?i)\b(?:creds|credentials?|logins?|passwords?|has[łl][oa]|dane logowania)\b")
 _CREDS_WINDOW = 600
 _WORD_RE = re.compile(r"[^\s,;()\[\]{}<>\"']+")
-# A line holding exactly "<login> / <password>".
-_PAIR_LINE_RE = re.compile(r"(?m)^([ \t]*\S+[ \t]+/[ \t]+)(\S{4,})([ \t]*)$")
+# A line holding exactly "<login> / <password>", optionally after a "<label>:".
+_PAIR_LINE_RE = re.compile(r"(?m)^([ \t]*(?:\S+:[ \t]+)?\S+[ \t]+/[ \t]+)(\S{4,})([ \t]*)$")
 # Words that look random but are identifiers, not passwords.
 _NOT_PASSWORD_RE = re.compile(
     r"(?i)^(?:"
@@ -66,12 +66,13 @@ _NOT_PASSWORD_RE = re.compile(
     r"|[a-z]+_[A-Za-z0-9]+"  # prefixed ID: toolu_…, req_…, msg_…, session_…
     r"|v?\d+(?:\.\d+)+\S*"  # version
     r"|[A-Z]+-\d+"  # issue key
+    r"|[\w.]+(?:-[\w.]+)+-[0-9a-f]{7,40}"  # image or build tag ending in a commit hash
     r")$"
 )
 
 
 def _looks_like_password(word: str) -> bool:
-    word = word.rstrip(".:")
+    word = word.strip("`*_~").rstrip(".:")  # Markdown emphasis and code marks are not part of it
     if not 6 <= len(word) <= 64 or MASK in word or _NOT_PASSWORD_RE.match(word):
         return False
     if any(c in word for c in "/\\=:"):  # paths, URLs, key=value, times
@@ -84,9 +85,17 @@ def _looks_like_password(word: str) -> bool:
 
 
 def _mask_near_hints(text: str) -> str:
-    spans = [(m.end(), m.end() + _CREDS_WINDOW) for m in _CREDS_HINT_RE.finditer(text)]
-    if not spans:
+    hints = list(_CREDS_HINT_RE.finditer(text))
+    if not hints:
         return text
+    # A "<login> / <password>" line counts within a window after the hint (a heading such as
+    # "creds:" is followed by several lines). A lone password-looking word counts only on the
+    # hint's own line: further away, such words are commit hashes, tags and identifiers.
+    spans = [(m.end(), m.end() + _CREDS_WINDOW) for m in hints]
+    lines = []
+    for m in hints:
+        end = text.find("\n", m.end())
+        lines.append((m.end(), len(text) if end == -1 else end))
 
     def near(position: int) -> bool:
         return any(start <= position < end for start, end in spans)
@@ -97,7 +106,8 @@ def _mask_near_hints(text: str) -> str:
         return f"{match.group(1)}{MASK}{match.group(3)}"
 
     def word(match: re.Match) -> str:
-        return MASK if near(match.start()) and _looks_like_password(match.group(0)) else match.group(0)
+        on_hint_line = any(start <= match.start() < end for start, end in lines)
+        return MASK if on_hint_line and _looks_like_password(match.group(0)) else match.group(0)
 
     return _WORD_RE.sub(word, _PAIR_LINE_RE.sub(pair, text))
 

@@ -134,3 +134,22 @@ def test_identifiers_near_a_credentials_hint_are_not_masked(word):
 def test_issue_keys_are_not_secrets():
     assert redact({"jira_key": "PC-866", "api_key": "abcd1234"}) == {"jira_key": "PC-866", "api_key": MASK}
     assert redact_text('jira_key: PC-866, "jira_key": "PC-866"') == 'jira_key: PC-866, "jira_key": "PC-866"'
+
+
+def test_deploy_report_keeps_commit_hashes_and_image_tags():
+    report = (
+        "The fix is deployed to QA, but the chat checks are not done: the app needs a sign-in "
+        "and I am not allowed to type the account password there.\n\n"
+        "## Live on QA\n\n"
+        "- **Commit:** `8001e31` (merge of MR !199 into `main`; the fix itself is `a867130`)\n"
+        "- **Git tag:** `snapshot/main_20261202-1/2.2.0`\n"
+        "- **Image tag:** `brainstorm-2.2.0-202612021820-8001e310`, replacing "
+        "`brainstorm-2.2.0-202611302204-94095022`\n"
+        "- QA deploy job: https://gitlab.com/drfirst/peerson/brainstorm/-/jobs/18581953982 (success)\n"
+    )
+    assert redact_text(report) == report
+
+
+def test_password_on_the_hint_line_is_still_masked():
+    assert "Hunter2x" not in redact_text("the password is Hunter2x for now")
+    assert "`Hunter2x`" not in redact_text("password: `Hunter2x`")
