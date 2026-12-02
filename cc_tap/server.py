@@ -749,7 +749,7 @@ def _start_session(
         raise ToolError(
             "invalid_argument",
             f"permission_mode must be one of {list(control.permission_modes(config))}",
-            "Modes that skip prompts are never offered; 'auto' needs allow_auto_mode in ~/.cc-tap/config.json.",
+            "Modes that skip prompts are never offered; 'auto' needs allow_auto_mode in the config.",
         )
     path = control.resolve_allowed_dir(config, cwd)
     if path is None:
