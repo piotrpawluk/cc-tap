@@ -115,17 +115,15 @@ def test_symlink_out_of_an_allowed_directory_is_refused(tmp_path):
 
 def test_start_command():
     config = {**control.DEFAULT_CONFIG, "session_settings_file": "/etc/deny.json"}
-    command = control.start_command(config, "analyse PC-866", "PC-866", "uuid-1", "default")
+    command = control.start_command(config, "analyse PC-866", "PC-866", "default")
     assert command == [
-        "claude", "--bg", "--name", "PC-866", "--session-id", "uuid-1", "--remote-control", "PC-866",
+        "claude", "--bg", "--name", "PC-866", "--remote-control", "PC-866",
         "--permission-mode", "default", "--settings", "/etc/deny.json", "--", "[orchestrator] analyse PC-866",
     ]  # fmt: skip
 
 
 def test_prompt_cannot_inject_flags():
-    command = control.start_command(
-        control.DEFAULT_CONFIG, "--dangerously-skip-permissions", "t", "u", "default"
-    )
+    command = control.start_command(control.DEFAULT_CONFIG, "--dangerously-skip-permissions", "t", "default")
     assert command[-2:] == ["--", "[orchestrator] --dangerously-skip-permissions"]
 
 
@@ -157,3 +155,15 @@ def test_find_started_matches_title_and_time():
 @pytest.mark.parametrize("mode", ["bypassPermissions", "dontAsk"])
 def test_dangerous_permission_modes_are_not_offered(mode):
     assert mode not in control.PERMISSION_MODES
+
+
+def test_interrupt_evidence():
+    own = {"type": "control_request", "request": {"subtype": "interrupt"}}
+    marker = {
+        "type": "user",
+        "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]},
+    }
+    assert control.interrupt_evidence([own]) is False
+    assert control.interrupt_evidence([own, {"type": "result", "subtype": "success"}]) is False
+    assert control.interrupt_evidence([own, marker]) is True
+    assert control.interrupt_evidence([{"type": "result", "subtype": "error_interrupted"}]) is True

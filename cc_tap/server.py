@@ -245,34 +245,49 @@ def _error(code: str, message: str, hint: str = "") -> str:
     return _dumps({"error": {"code": code, "message": message, "hint": hint}})
 
 
-def _errors(fn):
-    """Turn failures of a tool into the fixed error shape instead of an exception."""
+def _errors(fn, audit_as: str = ""):
+    """Turn failures of a tool into the fixed error shape instead of an exception.
+
+    With `audit_as`, a refused or failed call is also written to the audit log, with the
+    tool's first argument (the sid, or the cwd for start_session) as its subject.
+    """
+
+    def refused(args, code: str, message: str, hint: str = "") -> str:
+        if audit_as:
+            subject = str(args[0]) if args else ""
+            is_sid = audit_as != "start_session"
+            model.audit(audit_as, subject if is_sid else "", "" if is_sid else subject, f"refused: {code}")
+        return _error(code, message, hint)
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
         except ToolError as e:
-            return _error(e.code, e.message, e.hint)
+            return refused(args, e.code, e.message, e.hint)
         except ValueError as e:
-            return _error("invalid_argument", str(e))
+            return refused(args, "invalid_argument", str(e))
         except req_lib.HTTPError as e:
             status = e.response.status_code if e.response is not None else None
             if status == 400:
-                return _error(
+                return refused(
+                    args,
                     "invalid_argument",
                     "The session API rejected the request (HTTP 400).",
                     "The sid is probably malformed; copy it from list_sessions. Retrying will not help.",
                 )
             if status == 404:
-                return _error("not_found", "No such session.", "Check the sid with list_sessions.")
-            return _error(
+                return refused(args, "not_found", "No such session.", "Check the sid with list_sessions.")
+            return refused(
+                args,
                 "bridge_error",
                 f"Session API answered HTTP {status}.",
                 "Try again; if it persists, the API changed.",
             )
         except (req_lib.RequestException, RuntimeError) as e:
-            return _error("bridge_error", str(e), "Check the network and 'claude /login' on this machine.")
+            return refused(
+                args, "bridge_error", str(e), "Check the network and 'claude /login' on this machine."
+            )
 
     return wrapper
 
@@ -662,7 +677,7 @@ async def send_message(
         timeout_s: How long to wait (default 120).
         queue: Send even if the session is in the middle of a turn (otherwise error 'busy').
     """
-    return await asyncio.to_thread(_errors(_send_message), sid, text, wait, timeout_s, queue)
+    return await asyncio.to_thread(_errors(_send_message, "send_message"), sid, text, wait, timeout_s, queue)
 
 
 def _interrupt_session(sid: str) -> str:
@@ -671,7 +686,11 @@ def _interrupt_session(sid: str) -> str:
     full_id = raw.get("id", sid)
     before = model.status(raw)
     if before != "running":
-        return _dumps({"status": before, "interrupted": False, "note": "The session was not running."})
+        return _dumps(
+            {"status": before, "was_running": False, "stopped": False, "interrupt_confirmed": False}
+        )
+    tail, info = _tail(full_id, n=1)
+    cursor = tail[-1].get("uuid", "") if tail and info["complete"] else ""
     _with_retry(lambda c: c.send_interrupt(full_id))
     after = before
     for _ in range(8):
@@ -680,10 +699,19 @@ def _interrupt_session(sid: str) -> str:
         if after != "running":
             break
     stopped = after != "running"
-    model.audit("interrupt_session", full_id, "", "stopped" if stopped else "still_running")
-    out = {"status": after, "interrupted": stopped}
+    confirmed = False
+    if stopped and cursor:
+        page = _with_retry(lambda c: c.get_events_page(full_id, {"after_id": cursor}))
+        confirmed = control.interrupt_evidence(page.get("data", []))
+    model.audit("interrupt_session", full_id, "", f"stopped={stopped} confirmed={confirmed}")
+    out: dict = {"status": after, "was_running": True, "stopped": stopped, "interrupt_confirmed": confirmed}
     if not stopped:
         out["note"] = "Interrupt was sent but the session is still running; it may not have been delivered."
+    elif not confirmed:
+        out["note"] = (
+            "The session is no longer running, but nothing shows that the interrupt caused it: "
+            "the turn may have ended by itself. Background tasks of the session are not stopped."
+        )
     return _dumps(out)
 
 
@@ -694,7 +722,7 @@ async def interrupt_session(sid: str) -> str:
     Args:
         sid: The session ID (with or without 'session_' prefix).
     """
-    return await asyncio.to_thread(_errors(_interrupt_session), sid)
+    return await asyncio.to_thread(_errors(_interrupt_session, "interrupt_session"), sid)
 
 
 START_VISIBLE_TIMEOUT_S = 45
@@ -737,8 +765,7 @@ def _start_session(
         title = f"{title} {uuid.uuid4().hex[:4]}"  # the new session is recognised by its title
     if branch:
         prompt = f"Work on git branch '{branch}' (create it if it does not exist).\n\n{prompt}"
-    local_id = control.new_local_id()
-    command = control.start_command(config, prompt, title, local_id, permission_mode)
+    command = control.start_command(config, prompt, title, permission_mode)
     started_at = time.time()
     try:
         done = control.launch(command, path)
@@ -763,7 +790,7 @@ def _start_session(
         model.audit("start_session", "", f"{title} in {path}", "started_but_not_visible")
         raise ToolError(
             "bridge_error",
-            f"The session was started locally (id {local_id}, title '{title}') but did not appear in the "
+            f"The session was started locally (title '{title}') but did not appear in the "
             "session list, so cc-tap cannot reach it.",
             "It probably runs without Remote Control. Check 'claude agents' on the Mac.",
         )
@@ -771,7 +798,6 @@ def _start_session(
     meta.set(found["id"], stored)
     model.audit("start_session", found["id"], f"{title} in {path} prompt {control.digest(prompt)}", "started")
     out = model.build(found, {"cwd": path, "branch": None, "worktree": None}, stored)
-    out["local_session_id"] = local_id
     return _dumps(out)
 
 
@@ -798,7 +824,7 @@ async def start_session(
         permission_mode: default, acceptEdits, plan or auto.
     """
     return await asyncio.to_thread(
-        _errors(_start_session), cwd, prompt, title, jira_key, branch, permission_mode
+        _errors(_start_session, "start_session"), cwd, prompt, title, jira_key, branch, permission_mode
     )
 
 

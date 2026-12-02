@@ -5,7 +5,6 @@ import json
 import os
 import subprocess
 import time
-import uuid
 from collections.abc import Callable
 
 from cc_tap import model
@@ -172,9 +171,9 @@ def wait_for_reply(
     return {"status": "running", "timed_out": True, "response_so_far": _joined(texts)}
 
 
-def start_command(config: dict, prompt: str, title: str, local_id: str, permission_mode: str) -> list[str]:
+def start_command(config: dict, prompt: str, title: str, permission_mode: str) -> list[str]:
     """The command that starts a background Claude Code session with Remote Control."""
-    command = [config["claude_bin"], "--bg", "--name", title, "--session-id", local_id]
+    command = [config["claude_bin"], "--bg", "--name", title]
     if config.get("start_with_remote_control"):
         command += ["--remote-control", title]
     command += ["--permission-mode", permission_mode]
@@ -190,8 +189,16 @@ def launch(command: list[str], cwd: str) -> subprocess.CompletedProcess:
     )
 
 
-def new_local_id() -> str:
-    return str(uuid.uuid4())
+def interrupt_evidence(events: list[dict]) -> bool:
+    """Whether events that followed an interrupt request show a turn being cut short."""
+    for event in events:
+        if event.get("type") == "control_request":
+            continue  # the interrupt request itself
+        if event.get("type") == "result" and "interrupt" in str(event.get("subtype", "")).lower():
+            return True
+        if "[Request interrupted" in json.dumps(event.get("message", ""), default=str):
+            return True
+    return False
 
 
 def find_started(raws: list[dict], title: str, started_at: float) -> dict | None:

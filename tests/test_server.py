@@ -523,9 +523,39 @@ def test_send_message_wait_does_not_send_before_history_is_caught_up(actions):
 def test_interrupt_session_on_a_session_that_is_not_running(actions):
     assert tool("interrupt_session", {"sid": "01A"}) == {
         "status": "waiting_permission",
-        "interrupted": False,
-        "note": "The session was not running.",
+        "was_running": False,
+        "stopped": False,
+        "interrupt_confirmed": False,
     }
+
+
+def test_interrupt_session_does_not_claim_an_interrupt_it_cannot_show(actions, monkeypatch):
+    monkeypatch.setitem(SESSIONS[0], "status_bucket", "working")
+    actions.tail_events = [{"uuid": "c0", "type": "user"}]
+
+    def interrupt(sid):
+        monkeypatch.setitem(SESSIONS[0], "status_bucket", "completed")
+
+    monkeypatch.setattr(actions, "send_interrupt", interrupt, raising=False)
+    monkeypatch.setattr(server.time, "sleep", lambda s: None)
+    monkeypatch.setattr(actions, "get_events_page", lambda sid, params=None: {"data": [{"type": "result"}]})
+    out = tool("interrupt_session", {"sid": "01A"})
+    assert out["was_running"] is True
+    assert out["stopped"] is True
+    assert out["interrupt_confirmed"] is False
+    assert "may have ended by itself" in out["note"]
+
+
+def test_refused_calls_are_audited(actions, tmp_path):
+    tool("send_message", {"sid": "01B", "text": "hi"})
+    tool("start_session", {"cwd": "/tmp", "prompt": "x"})
+    entries = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+    assert [(e["tool"], e["result"]) for e in entries] == [
+        ("send_message", "refused: offline"),
+        ("start_session", "refused: cwd_not_allowed"),
+    ]
+    assert entries[0]["sid"] == "01B"
+    assert entries[1]["summary"] == "/tmp"
 
 
 @pytest.fixture
@@ -569,6 +599,7 @@ def test_start_session_starts_in_an_allowed_directory(actions, starting, tmp_pat
     assert out["cwd"] == str(starting.resolve())
     assert out["meta"]["jira_key"] == "PC-900"
     assert out["meta"]["started_by"] == "orchestrator"
+    assert "local_session_id" not in out
     command, cwd = actions.launched[0]
     assert cwd == str(starting.resolve())
     assert command[-1].startswith("[orchestrator] Work on git branch 'PC-900'")
