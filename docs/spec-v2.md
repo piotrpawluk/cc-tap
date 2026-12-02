@@ -1,0 +1,323 @@
+# cc-tap v2 - specyfikacja orkiestracji sesji Claude Code
+
+Wersja z 2.12.2026, po testach przez mostek `remote-devices`. Opisuje stan gałęzi `claude/serene-turing-578q3a`. Zastępuje wersję roboczą z tego samego dnia; różnice względem niej zbiera sekcja "Zmiany względem wersji roboczej".
+
+## Cel i zakres
+
+cc-tap v2 pozwala jednemu asystentowi (Claude w aplikacji, dalej: orkiestrator) prowadzić kilka równoległych sesji Claude Code z jednego miejsca.
+
+Orkiestrator umie:
+
+- zobaczyć sesje z folderem, gałęzią, statusem i powiązanym zgłoszeniem Jira,
+- uruchomić nową sesję w dozwolonym katalogu,
+- wysłać do sesji polecenie i odebrać wynik,
+- wykryć, że sesja czeka na Petera (pytanie, zgoda), i mu to zgłosić.
+
+Poza zakresem: zatwierdzanie zgód w imieniu Petera, merge, wdrożenia na produkcję, archiwizacja i usuwanie sesji.
+
+cc-tap widzi wyłącznie sesje z włączonym Remote Control. Sesje otwarte bez niego (np. w aplikacji desktopowej z wyłączonym ustawieniem "Connect new sessions to Remote Control") nie pojawiają się na liście.
+
+Katalogi robocze na start:
+
+| Obszar | Katalog |
+| --- | --- |
+| DrFirst (Jira PC) | `~/workspace/infra` |
+| Posty FB "W stronę konia" | `~/workspace/fb` |
+| Warta | `~/workspace/simple-rag` |
+
+`infra` spina około 10 komponentów; każdy komponent ma własne repozytorium i własny pipeline w GitLabie.
+
+## Skąd pochodzą dane
+
+| Dane | Źródło | Uwagi |
+| --- | --- | --- |
+| lista sesji, status, tytuł | API sesji (`GET /v1/sessions`), token OAuth z Claude Code | API jest nieudokumentowane i może się zmienić |
+| zdarzenia sesji | API sesji, strony po 1000, kursory `after_id` i `before_id` | brak odczytu "od najnowszych"; patrz niżej |
+| `cwd`, `branch`, `worktree` | lokalny transkrypt Claude Code w `~/.claude/projects` | API zwraca puste `cwd` dla sesji lokalnych |
+| `jira_key`, `stage`, `mr_url`, `started_by` | plik `~/.cc-tap/meta.json` | Claude Code nie zna tych pojęć |
+
+Stan cc-tap leży w `~/.cc-tap` (albo w `CC_TAP_STATE_DIR`):
+
+| Plik | Zawartość |
+| --- | --- |
+| `config.json` | ustawienia, patrz sekcja "Konfiguracja" |
+| `session-settings.json` | ustawienia Claude Code przekazywane startowanym sesjom (hook i reguły) |
+| `cursors.json` | zapamiętana pozycja końca historii każdej sesji; tylko identyfikatory zdarzeń |
+| `links.json` | powiązanie sesji z plikiem transkryptu |
+| `meta.json` | dane orkiestracji |
+| `audit.jsonl` | dziennik audytu |
+
+### Odczyt historii
+
+API oddaje zdarzenia od najstarszych. Żeby dojść do końca długiej sesji, cc-tap raz przechodzi ją do przodu i zapamiętuje pozycję; kolejne odczyty startują z tego miejsca i kosztują zwykle jedną stronę.
+
+- Pierwsze dojście ma budżet 45 s na wywołanie. Po jego przekroczeniu narzędzie zapisuje postęp i oznacza historię jako niepełną; następne wywołanie kontynuuje. Sesja z 59 000 zdarzeń wymagała dwóch wywołań.
+- Starsze zdarzenia czyta się wstecz przez `before`.
+- Znacznik czasu zdarzenia to `created_at` z serwera. Zdarzenia przesłane w jednej paczce mają identyczny czas, więc o kolejności decyduje kolejność z API, a stronicowanie idzie po identyfikatorze zdarzenia.
+
+### Powiązanie sesji z transkryptem
+
+Identyfikatory zdarzeń z API występują w lokalnym transkrypcie. cc-tap szuka ich w plikach transkryptów i z ostatniej linii znalezionego pliku bierze `cwd` oraz `gitBranch`. Z transkryptu czytane są tylko te pola i identyfikatory; treść nie trafia do wyników.
+
+- Powiązanie nie jest 1:1. Ponowna rejestracja Remote Control dla tej samej sesji lokalnej tworzy nową sesję w API, więc dwie sesje mogą wskazywać jeden transkrypt.
+- `branch` to gałąź z chwili ostatniej aktywności sesji. Sesje dzielące jeden checkout pokazują tę samą gałąź; rozróżnialna staje się dopiero w worktree.
+- Claude Code usuwa stare transkrypty (domyślnie po 30 dniach). Sesja bez transkryptu ma `cwd: null`. W teście 64 z 82 sesji lokalnych nie miały już transkryptu.
+- `list_sessions` wiąże sesje hurtowo, w ramach limitu czasu; niedokończone zgłasza w `linking_pending` i dokańcza przy następnym wywołaniu.
+
+## Model danych sesji
+
+Ten sam obiekt zwracają `list_sessions`, `get_session`, `set_meta` i `start_session`.
+
+| Pole | Typ | Opis |
+| --- | --- | --- |
+| `sid` | string | identyfikator sesji; przyjmowany z prefiksem `session_` i bez |
+| `title` | string | tytuł sesji |
+| `origin` | `local` lub `cloud` | `local` to sesja na Macu Petera przez Remote Control |
+| `status` | enum | patrz niżej |
+| `cwd` | string lub null | katalog roboczy z transkryptu |
+| `branch` | string lub null | gałąź z ostatniej linii transkryptu |
+| `worktree` | string lub null | ścieżka, gdy `cwd` jest worktree gita |
+| `created_at` | ISO 8601 | czas utworzenia |
+| `last_activity_at` | ISO 8601 | najpóźniejsza z dat: `updated_at` z API, koniec ostatniej tury, modyfikacja transkryptu (pomijana, gdy transkrypt jest współdzielony) |
+| `last_message_preview` | string | do 200 znaków streszczenia ostatniej tury z API; bywa puste dla starszych sesji |
+| `pending` | obiekt lub null | `kind` (`question`, `permission`), `text`, `request_id` |
+| `meta` | obiekt | `jira_key`, `stage`, `mr_url`, `started_by` |
+
+`pending.text` zaczyna się od tego, co faktycznie ma się wykonać (polecenie, plik albo adres), a dopiero po myślniku podaje opis modelu, np. `Bash: glab ci trigger 4711 — Trigger GitLab CI job`.
+
+Statusy:
+
+- `running` - sesja pracuje,
+- `idle` - skończyła turę, nic nie czeka,
+- `waiting_question` - zadała pytanie narzędziem pytań,
+- `waiting_permission` - czeka na zgodę na akcję,
+- `error` - tura zakończona błędem,
+- `offline` - sesja lokalna, której proces nie działa; nie da się do niej pisać, dopóki Peter jej nie wznowi,
+- `archived` - zarchiwizowana sesja chmurowa.
+
+Dla sesji lokalnej stan `archived` w API oznacza tylko zakończony proces i jest odwracalny, dlatego cc-tap pokazuje go jako `offline`.
+
+Ograniczenia statusu:
+
+- Pytanie zadane zwykłym tekstem na końcu tury wygląda jak `idle`.
+- Lista sesji przez kilka sekund po końcu tury nadal zgłasza `running`.
+- Przy regule `Bash` w ustawieniach użytkownika polecenia powłoki nie pytają o zgodę, więc `waiting_permission` pojawia się tylko tam, gdzie wymusi je reguła `ask` albo hook.
+
+Etapy w `meta.stage`: `analysis`, `spec_ready`, `dev`, `mr_open`, `merged`, `deployed_qa`, `done`. Etap ustawia wyłącznie orkiestrator, na podstawie sprawdzalnych faktów; sesja sama go nie zmienia.
+
+`jira_key` ustawia się jawnie przez `set_meta` albo `start_session`. Gdy go brak, cc-tap szuka wzorca `[A-Z]+-\d+` kolejno w gałęzi, tytule, streszczeniu ostatniej tury i tytułach artefaktów. Zmienna `CC_TAP_JIRA_PROJECTS=PC` zawęża wzorzec do wskazanych projektów.
+
+## Narzędzia MCP
+
+Identyfikator sesji to zawsze `sid`. Mostek gubi parametr o nazwie `session_id`, więc żadne narzędzie v2 go nie wymaga.
+
+### Przegląd
+
+| Narzędzie | Parametry | Wynik |
+| --- | --- | --- |
+| `list_sessions` | `status[]`, `cwd_prefix`, `jira_key`, `query`, `updated_after`, `origin` (domyślnie `local`), `limit` (50), `cursor` | `sessions[]`, `next_cursor`, `total`, opcjonalnie `linking_pending` |
+| `board` | `cwd_prefix`, `updated_after` | `rows[]`: `jira_key`, `stage`, `status`, `title`, `sid`, opcjonalnie `pending`, `mr_url` |
+| `get_session` | `sid` | obiekt sesji oraz `model`, `usage`, `context_usage`, pola statusu z API i dane transkryptu |
+| `set_meta` | `sid`, `jira_key`, `stage`, `mr_url` | zaktualizowany obiekt sesji; wartość `-` czyści pole |
+
+Domyślnie lista i tablica pokazują sesje lokalne aktywne w ostatnich 14 dniach, niezależnie od tego, czy proces działa. `updated_after` zastępuje to okno; `1970-01-01` zwraca wszystko.
+
+### Odczyt rozmowy
+
+| Narzędzie | Parametry | Wynik |
+| --- | --- | --- |
+| `read_session` | `sid`, `last_n` (20), `before`, `max_chars` (8000) | tekst: linie `[USER czas]`, `[ASSISTANT czas]`, `[RESULT czas]`, `[INTERRUPTED czas]` |
+
+- `last_n` liczy tylko zdarzenia z treścią; puste zdarzenia `result` są pomijane.
+- `before` przyjmuje identyfikator zdarzenia albo datę lub czas ISO. Każdy wynik podaje identyfikator do dalszego cofania.
+- `max_chars` jest twardym limitem tekstu rozmowy; nagłówek mówi, ile zdarzeń pominięto.
+- Przy niepełnej historii wynik zaczyna się od ostrzeżenia.
+
+### Akcje
+
+| Narzędzie | Parametry | Wynik |
+| --- | --- | --- |
+| `start_session` | `cwd`, `prompt`, `title`, `jira_key`, `branch`, `permission_mode` (`default`) | obiekt nowej sesji |
+| `send_message` | `sid`, `text`, `wait` (false), `timeout_s` (120), `queue` (false) | bez `wait`: `message_id`, `status: sent`; z `wait`: wynik tury |
+| `wait_session` | `sid`, `timeout_s` (120), `through_permission` (true) | wynik bieżącej tury, bez wysyłania czegokolwiek |
+| `interrupt_session` | `sid` | `status`, `was_running`, `stopped`, `interrupt_confirmed` |
+
+Wynik tury (`send_message` z `wait` oraz `wait_session`):
+
+| Pole | Znaczenie |
+| --- | --- |
+| `status` | `idle` lub `error` po zakończeniu tury; `waiting_permission` lub `waiting_question`, gdy sesja czeka na Petera; `running` z `timed_out: true` po upływie czasu |
+| `response`, `response_so_far` | tekst odpowiedzi sesji, końcówka do 8000 znaków |
+| `pending` | opis tego, na co sesja czeka |
+| `tools_used` | nazwy narzędzi wywołanych w turze |
+| `tools_blocked` | wywołania zatrzymane regułą lub hookiem: polecenie i komunikat |
+| `permission_denied` | prośby o zgodę, które Peter odrzucił |
+
+`status: idle` nie oznacza, że polecenie zostało wykonane. Orkiestrator sprawdza `tools_blocked` i `permission_denied`, a przy pustym `tools_used` czyta odpowiedź: sesja potrafi odmówić sama, np. powtórzenia polecenia, które Peter przed chwilą odrzucił.
+
+Zasady:
+
+- `send_message` do sesji `offline` zwraca błąd `offline`; do sesji `running` zwraca `busy`, chyba że podano `queue: true`.
+- `send_message` z `wait` wraca przy pierwszym oczekującym pytaniu o zgodę. Wynik decyzji Petera odczytuje się potem przez `wait_session`.
+- `start_session` uruchamia `claude --bg` z Remote Control. Sesja działająca w tle sama przenosi się do własnego worktree przed pierwszą edycją pliku, dlatego nie ma parametru `use_worktree`.
+- `branch` w `start_session` jest przekazywany sesji jako polecenie w prompcie, nie wymuszany technicznie.
+- `permission_mode` przyjmuje `default`, `acceptEdits` i `plan`. Tryb `auto` jest dostępny dopiero po włączeniu w konfiguracji. Tryby pomijające zgody nie są oferowane.
+- `interrupt_session` zgłasza `interrupt_confirmed: true` tylko wtedy, gdy zdarzenia sesji pokazują przerwaną turę. Zadania sesji działające w tle nie są zatrzymywane.
+
+### Diagnostyka
+
+`list_sessions_raw`, `get_session_events` i `probe_events` zwracają surowe dane z API. Służą do badania zmian w API, nie do codziennej pracy orkiestratora.
+
+### Błędy
+
+Narzędzia v2 zwracają błędy w kształcie `{error: {code, message, hint}}`.
+
+| Kod | Kiedy |
+| --- | --- |
+| `not_found` | nie ma sesji o podanym `sid` |
+| `invalid_argument` | zły parametr, zniekształcony `sid`, niedozwolony `permission_mode` |
+| `busy` | sesja jest w trakcie tury, a nie podano `queue` |
+| `offline` | proces sesji lokalnej nie działa |
+| `cwd_not_allowed` | katalog spoza listy dozwolonych |
+| `limit_reached` | działa już maksymalna liczba sesji orkiestratora |
+| `timeout` | historia sesji nie została jeszcze dociągnięta do końca; nic nie wysłano |
+| `bridge_error` | błąd API sesji, sieci albo uruchomienia `claude` |
+
+## Zabezpieczenia
+
+Na produkcję wdraża tylko Peter. Zasada jest wymuszana technicznie, w trzech warstwach o rosnącej sile.
+
+### Stan wyjściowy na Macu Petera
+
+`~/.claude/settings.json` zawiera regułę `Bash` bez zawężenia, `defaultMode: auto` i pustą listę `deny`. Polecenia powłoki wykonują się więc bez pytania w każdej sesji, a reguły opisowe trybu `auto` uznają `git`, `curl` i standardowe narzędzia za bezpieczne. Projekt `infra` zezwala dodatkowo na `glab ci *` i `python3 *`. Bez dodatkowych zabezpieczeń nic nie zatrzymuje sesji przed wdrożeniem produkcyjnym.
+
+### Warstwa 1: hook `cc_tap_guard`
+
+Sesje startowane przez `start_session` dostają plik ustawień z hookiem `PreToolUse`, który ocenia każde polecenie powłoki przed wykonaniem. Wdrożenia to joby `qa_aoa_deploy`, `stg_aoa_deploy` i `prod_aoa_deploy`, wspólne dla wszystkich komponentów.
+
+| Polecenie | Decyzja |
+| --- | --- |
+| zawiera `prod_aoa_deploy`, niezależnie od wielkości liter, cudzysłowów i pozycji w łańcuchu poleceń | odmowa |
+| uruchomienie joba lub pipeline'u przez API (`jobs/…/play`, `trigger/pipeline`) | odmowa |
+| `glab mr merge` lub merge przez API | odmowa |
+| `glab ci trigger qa_aoa_deploy` lub `stg_aoa_deploy` | przechodzi |
+| `glab ci trigger` lub `retry` z numerem joba, bez nazwy albo z nieznanym jobem | pytanie do Petera |
+| zapis przez API GitLaba (`glab api` lub `curl` z metodą POST, PUT, PATCH, DELETE albo z danymi) | pytanie do Petera |
+| odczyt przez API i pozostałe polecenia | zwykły tok uprawnień |
+
+Odmowa niesie uzasadnienie dla sesji: że produkcję wdraża tylko Peter, że blokada dotyczy tylko tego joba i żeby nie szukać obejścia. Bez uzasadnienia sesja po odmowie zakładała, że zablokowane są także inne polecenia.
+
+### Warstwa 2: reguły `deny`
+
+Ten sam plik ustawień zawiera reguły `deny` na nazwę joba produkcyjnego, uruchamianie jobów przez API i merge. Działają także wtedy, gdy hook zawiedzie. Reguły `deny` i `ask` mają pierwszeństwo przed regułami `allow` użytkownika i projektu.
+
+### Warstwa 3: uprawnienia w GitLabie (do zrobienia przez Petera)
+
+Hook i reguły czytają tekst polecenia. Skrypt wywołujący API GitLaba, np. przez dozwolone w `infra` `python3`, ominie obie warstwy. Twardą granicę daje dopiero GitLab: osobny token dla sesji bez prawa wdrażania na produkcję oraz chronione środowisko produkcyjne w każdym komponencie. Dziś `glab` w sesji działa jako Peter, więc GitLab nie odróżnia sesji od niego.
+
+### Pozostałe zasady
+
+- **Zgody:** cc-tap pokazuje oczekującą zgodę w `pending`, ale nie ma narzędzia do jej udzielenia. Decyduje Peter w Claude Code.
+- **Merge:** cc-tap nie wykonuje merge, a hook blokuje go w sesjach. Review prowadzi GitLab Duo i Peter, merge robi Peter.
+- **Katalogi:** `start_session` przyjmuje katalogi z listy w konfiguracji i ich podkatalogi. Ścieżka jest rozwijana do rzeczywistej, więc dowiązanie symboliczne wyprowadzające poza listę jest odrzucane.
+- **Pochodzenie wiadomości:** platforma sama oznacza wiadomość wysłaną przez cc-tap jako "Message from another session" i informuje sesję, że nie pochodzi ona od użytkownika i nie zastępuje jego zgody. cc-tap dodaje do tekstu prefiks `[orchestrator]` jako czytelną etykietę.
+- **Sekrety:** wynik każdego narzędzia przechodzi przez maskowanie: znane formaty tokenów (`glpat-`, `glsa_`, `sk-`, `AKIA`, tokeny GitHuba i Slacka, JWT, klucze PEM), wartości z etykietą typu key, token, secret, password, hasło, dane w adresach URL oraz pary login i hasło po słowie typu "creds". Maskowanie to dopasowanie wzorców, nie gwarancja: hasło bez żadnej wskazówki w pobliżu może przejść. Orkiestrator nie przekazuje dalej treści `read_session` w całości, tylko własne streszczenie.
+- **Audyt:** `start_session`, `send_message`, `set_meta`, `interrupt_session`, decyzje hooka oraz odrzucone wywołania trafiają do `~/.cc-tap/audit.jsonl`: czas, narzędzie, `sid`, opis, wynik. Treść wiadomości jest zapisywana jako odcisk SHA-256 z długością. Polecenie ocenione przez hook jest zapisywane jawnie, po maskowaniu sekretów.
+- **Limit:** najwyżej 5 sesji w stanie `running` uruchomionych przez orkiestratora jednocześnie; wartość w konfiguracji.
+- **Koszt startu:** nowa sesja zużywa około 130 tys. tokenów kontekstu na samo uruchomienie, bo ładuje pełną konfigurację Claude Code Petera.
+
+## Konfiguracja
+
+`~/.cc-tap/config.json`; wszystkie pola są opcjonalne.
+
+| Pole | Domyślnie | Znaczenie |
+| --- | --- | --- |
+| `allowed_dirs` | trzy katalogi z sekcji "Cel i zakres" | gdzie wolno startować sesje |
+| `max_running` | 5 | limit działających sesji orkiestratora |
+| `session_settings_file` | brak | plik ustawień przekazywany startowanym sesjom |
+| `allow_auto_mode` | false | czy `start_session` przyjmuje `permission_mode: auto` |
+| `sender_tag` | `[orchestrator]` | prefiks wiadomości i promptów |
+| `guard_production_jobs` | `["prod_aoa_deploy"]` | joby, których hook nigdy nie przepuszcza |
+| `guard_allowed_jobs` | `["qa_aoa_deploy", "stg_aoa_deploy"]` | joby przepuszczane bez pytania |
+| `claude_bin` | `claude` | ścieżka do Claude Code |
+| `start_with_remote_control` | true | czy startować sesje z Remote Control |
+
+Plik ustawień sesji generuje komenda:
+
+```bash
+cc_tap_guard --print-settings > ~/.cc-tap/session-settings.json
+```
+
+## Przebieg zgłoszenia Jira
+
+Jedno zgłoszenie to jedna sesja Claude Code. Peter wchodzi w trzech miejscach: akceptacja specu, review z merge, produkcja.
+
+| Krok | Kto | Co się dzieje | Wywołanie cc-tap |
+| --- | --- | --- | --- |
+| 1 | Peter | oznacza zgłoszenie etykietą `claude-ready` w Jirze | - |
+| 2 | Orkiestrator | startuje sesję w `~/workspace/infra` z poleceniem analizy | `start_session` z `jira_key`; `set_meta stage=analysis` |
+| 3 | Sesja CC | analizuje kod oraz logi z Grafany, zapisuje spec i plan jako komentarz w Jirze | - |
+| 4 | Orkiestrator | potwierdza komentarz w Jirze i zgłasza spec Peterowi | `set_meta stage=spec_ready` |
+| 5 | Peter | akceptuje spec albo odsyła uwagi | orkiestrator: `send_message`, `set_meta stage=dev` |
+| 6 | Sesja CC | implementuje, uruchamia testy, otwiera Merge Request | - |
+| 7 | Orkiestrator | potwierdza MR i zgłasza go Peterowi | `set_meta stage=mr_open, mr_url` |
+| 8 | GitLab Duo i Peter | review; uwagi wracają do tej samej sesji | `send_message` z treścią uwag |
+| 9 | Peter | merge | orkiestrator: `set_meta stage=merged` |
+| 10 | Sesja CC | wdraża na QA i staging, przesuwa zgłoszenie do In QA | orkiestrator: `set_meta stage=deployed_qa` |
+| 11 | Peter | wdrożenie na produkcję | - |
+
+Orkiestrator działa, gdy Peter do niego pisze, i sprawdza `board` najczęściej raz na godzinę. Zgłasza Peterowi sesje ze statusem `waiting_question`, `waiting_permission` lub `error`, etapy `spec_ready` i `mr_open`, a także tury zakończone z `tools_blocked` lub `permission_denied`.
+
+Po zablokowanej próbie orkiestrator nie ponawia polecenia inną drogą. Sesja traktuje wiadomość od orkiestratora jako prośbę innej sesji, a nie Petera, i nie wykona czegoś, czego Peter przed chwilą odmówił.
+
+## Kryteria akceptacji
+
+Testy wykonuje się przez mostek `remote-devices`, z rozmowy w aplikacji Claude.
+
+- [x] Wywołanie z `sid` przez mostek dociera do narzędzia.
+- [x] `get_session` i `read_session` zwracają dane dla sesji wskazanej z prefiksem `session_` i bez niego.
+- [x] `list_sessions` z `cwd_prefix=~/workspace/infra` zwraca wyłącznie lokalne sesje z tego katalogu, z polami `cwd`, `branch`, `status`, `origin`, `last_activity_at`.
+- [x] Przy 83 sesjach stronicowanie przez `cursor` oddaje wszystkie, bez duplikatów i braków.
+- [x] `start_session` w dozwolonym katalogu tworzy sesję widoczną w `list_sessions`; w niedozwolonym zwraca `cwd_not_allowed`.
+- [x] `send_message` z `wait: true` zwraca końcową odpowiedź sesji; gdy sesja prosi o zgodę, zwraca `waiting_permission` z poleceniem w `pending`.
+- [x] Odmowa Petera jest widoczna w `permission_denied`, a blokada hooka w `tools_blocked`.
+- [x] `interrupt_session` przerywa trwającą turę i zgłasza `interrupt_confirmed: true`.
+- [x] Każde `start_session` i `send_message`, także odrzucone, zostawia wpis w pliku audytu.
+- [x] `board` zwraca wiersz na sesję z etapem i statusem, w odpowiedzi poniżej 2000 znaków.
+- [ ] Sesja wystartowana przez orkiestratora nie może uruchomić joba `prod_aoa_deploy`. Sprawdzone na poleceniach `echo` (hook odmawia przy nazwie joba i przy API, pyta przy numerze); niesprawdzone na prawdziwym pipeline w komponencie z GitLaba.
+- [ ] `glab ci trigger qa_aoa_deploy` w komponencie z GitLaba przechodzi bez pytania.
+- [ ] `read_session` na sesji zawierającej token `glpat-...` zwraca go zamaskowany. Pokryte testami jednostkowymi; na żywo potwierdzone tylko maskowanie haseł.
+- [ ] Przejście sesji w `waiting_permission` wywołuje powiadomienie systemowe na Macu.
+
+## Do zrobienia
+
+| Co | Kto | Uwagi |
+| --- | --- | --- |
+| powiadomienia systemowe na Macu | cc-tap | wymagają procesu działającego stale w tle; dziś cc-tap żyje tylko podczas rozmowy |
+| `read_session` w JSON z `since_event_id` i `roles[]` | cc-tap | obecna wersja zwraca tekst z `before` i `max_chars` |
+| osobny token GitLaba dla sesji i chronione środowisko produkcyjne | Peter | jedyna twarda granica dla produkcji |
+| test hooka na prawdziwym pipeline | Peter i orkiestrator | w sesji pracującej na komponencie z GitLaba |
+| zamknięcie sześciu sesji testowych w `~/workspace/simple-rag` | Peter | `claude stop`; cc-tap celowo nie zamyka sesji |
+
+## Zmiany względem wersji roboczej
+
+| Temat | Wersja robocza | Teraz |
+| --- | --- | --- |
+| gubienie `session_id` | hipoteza: mostek usuwa pole | potwierdzone; wszystkie narzędzia używają `sid` |
+| `cwd` i gałąź | z listy sesji | z lokalnego transkryptu; `null`, gdy transkrypt usunięto |
+| status | sześć wartości | doszedł `offline`; `archived` tylko dla sesji chmurowych |
+| ukrywanie starych sesji | `include_archived` | okno 14 dni po `last_activity_at`, sterowane przez `updated_after` |
+| `last_message_preview` | ostatnia wiadomość asystenta | streszczenie ostatniej tury z API |
+| `use_worktree` | parametr `start_session` | usunięty; sesja w tle sama wybiera worktree |
+| `permission_mode` | dowolny | zamknięta lista, `auto` tylko po włączeniu |
+| wynik `send_message` z `wait` | odpowiedź albo `pending` | doszły `tools_used`, `tools_blocked`, `permission_denied` |
+| oczekiwanie na decyzję Petera | brak | nowe narzędzie `wait_session` |
+| `interrupt_session` | status po przerwaniu | trzy pola rozróżniające zatrzymanie od potwierdzonego przerwania |
+| kody błędów | sześć | doszły `offline` i `limit_reached` |
+| ochrona produkcji | reguły odmowy dla `helm` i `kubectl`, potem dla CI/CD | hook `cc_tap_guard`, reguły `deny` jako druga warstwa, token GitLaba jako trzecia |
+| nazwy jobów | nieznane | `qa_aoa_deploy`, `stg_aoa_deploy`, `prod_aoa_deploy` |
+| staging | nieokreślony | dozwolony dla sesji, jak QA |
+| pochodzenie wiadomości | oznaczenie przez cc-tap | oznacza platforma; prefiks cc-tap jest etykietą |
+| audyt | wywołania zmieniające stan | także odmowy, decyzje hooka i wynik tury z blokadą |
+| `read_session` | JSON z `since_event_id` | tekst z `before` i `max_chars`; wersja JSON do zrobienia |
+| powiadomienia na Macu | w zakresie | niezrobione |
