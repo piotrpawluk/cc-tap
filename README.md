@@ -90,8 +90,23 @@ Optional `~/.cc-tap/config.json`:
 }
 ```
 
-`session_settings_file` is passed to every started session with `--settings`; use it for deny rules
-that must hold in orchestrated sessions. cc-tap has no tool to approve a permission request, to merge,
+`session_settings_file` is passed to every started session with `--settings`; use it for rules
+that must hold in orchestrated sessions.
+
+### Guard hook
+
+`cc_tap_guard` is a Claude Code `PreToolUse` hook for those sessions. Before each Bash call it
+denies production deploy jobs (`guard_production_jobs`), playing jobs or pipelines through the
+GitLab API, and merging; it asks the user before a `glab ci trigger`/`retry` that names no known
+job and before writes through the GitLab API; QA and staging jobs (`guard_allowed_jobs`) pass.
+Its decisions are written to the audit log. Generate the settings file with the hook wired in:
+
+```bash
+cc_tap_guard --print-settings > ~/.cc-tap/session-settings.json
+```
+
+The hook reads the text of a command; it cannot see what a script does. Treat it as a safety net
+and give sessions a GitLab token that cannot deploy to production. cc-tap has no tool to approve a permission request, to merge,
 or to archive or delete a session.
 
 ## How it works

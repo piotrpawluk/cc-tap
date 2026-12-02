@@ -24,6 +24,9 @@ DEFAULT_CONFIG = {
     "allow_auto_mode": False,
     # Put in front of every message and prompt sent by cc-tap, so it is not mistaken for the user's.
     "sender_tag": "[orchestrator]",
+    # Jobs the guard hook never lets a session run, and jobs it lets through without asking.
+    "guard_production_jobs": ["prod_aoa_deploy"],
+    "guard_allowed_jobs": ["qa_aoa_deploy", "stg_aoa_deploy"],
     # Pass --remote-control to started sessions; without Remote Control cc-tap cannot see them.
     "start_with_remote_control": True,
 }
@@ -163,7 +166,7 @@ def _outcome(events: list[dict], tools: list[str]) -> dict:
     return out
 
 
-_DENIED_RESULT_RE = re.compile(r"(?i)permission\b.{0,80}\bdenied|\bdenied by\b|was blocked")
+_DENIED_RESULT_RE = re.compile(r"(?i)permission\b.{0,80}\bdenied|\bdenied by\b|\bblocked by\b|was blocked")
 
 
 def blocked_tools(events: list[dict]) -> list[dict]:

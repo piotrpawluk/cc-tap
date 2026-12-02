@@ -229,17 +229,6 @@ def test_denied_request_and_tools_are_reported_with_the_reply():
     }
 
 
-def test_example_session_settings_are_valid_and_block_production():
-    import pathlib
-
-    path = pathlib.Path(__file__).parent.parent / "examples" / "session-settings.aoa.json"
-    permissions = json.loads(path.read_text())["permissions"]
-    assert "Bash(*prod_aoa_deploy*)" in permissions["deny"]
-    assert not any("stg_aoa_deploy" in rule or "qa_aoa_deploy" in rule for rule in permissions["deny"])
-    assert "Bash(*jobs/*/play*)" in permissions["deny"]
-    assert not set(permissions["deny"]) & set(permissions["ask"])
-
-
 def tool_use(uuid, tool_id, command):
     block = {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": command}}
     return {"uuid": uuid, "type": "assistant", "message": {"content": [block]}}
@@ -329,3 +318,13 @@ def test_current_turn_starts_after_the_newest_typed_message():
     typed = {"type": "user", "message": {"content": "go"}}
     events = [typed, assistant("1", "a"), typed, tool_use("2", "t", "ls"), tool_result("3", "t", "ok")]
     assert [e.get("uuid") for e in control.current_turn(events)] == ["2", "3"]
+
+
+def test_call_stopped_by_the_guard_hook_is_reported_as_blocked():
+    reason = (
+        "Blocked by cc-tap: prod_aoa_deploy is a production deploy, and only Peter deploys to production."
+    )
+    events = [tool_use("1", "t1", "glab ci trigger prod_aoa_deploy"), tool_result("2", "t1", reason)]
+    assert control.blocked_tools(events) == [
+        {"text": "Bash: glab ci trigger prod_aoa_deploy", "message": reason}
+    ]
