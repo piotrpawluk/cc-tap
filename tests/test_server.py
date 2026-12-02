@@ -686,3 +686,18 @@ def test_wait_session_follows_the_current_turn_without_sending(actions, monkeypa
     assert tool("wait_session", {"sid": "01A", "timeout_s": 5})["status"] == "idle"
     assert seen == {"cursor": "a1", "initial": ["a1"], "stop": False}
     assert actions.sent == []
+
+
+def test_turn_outcome_is_audited_when_something_was_stopped(actions, monkeypatch, tmp_path):
+    actions.tail_events = [{"uuid": "c0", "type": "result"}]
+    outcome = {
+        "status": "idle",
+        "response": "no",
+        "tools_used": ["Bash"],
+        "permission_denied": [{"text": "x"}],
+    }
+    monkeypatch.setattr(server.control, "wait_for_reply", lambda client, sid, cursor, timeout_s: outcome)
+    tool("send_message", {"sid": "01A", "text": "go", "wait": True})
+    last = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])
+    assert last["summary"] == "turn: blocked_by_policy=0 denied_by_user=1"
+    assert last["result"] == "idle"

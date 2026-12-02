@@ -169,12 +169,27 @@ def _outcome(events: list[dict], tools: list[str]) -> dict:
 _DENIED_RESULT_RE = re.compile(r"(?i)permission\b.{0,80}\bdenied|\bdenied by\b|\bblocked by\b|was blocked")
 
 
-def blocked_tools(events: list[dict]) -> list[dict]:
-    """Tool calls that did not run because a permission rule or the user refused them.
+def _short(text: str, limit: int = 300) -> str:
+    """Text cut at a word boundary, without the prefix Claude Code puts before a hook's reason."""
+    text = re.sub(r"^PreToolUse:\w+ hook error:\s*", "", text.strip())
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0] + " …"
 
-    Found in the tool results the session received, so it covers deny rules (which raise no
-    permission request) as well as the user's own refusals.
+
+def blocked_tools(events: list[dict]) -> list[dict]:
+    """Tool calls stopped by a permission rule or a hook, as {text, message}.
+
+    Found in the tool results the session received, because a rule or hook raises no
+    permission request. Calls the user refused are not listed here: they are in
+    `permission_denied`, so a policy block and the user's own decision stay apart.
     """
+    refused_by_user = set()
+    for event in events:
+        if event.get("type") == "control_response":
+            answer = (event.get("response") or {}).get("response")
+            if isinstance(answer, dict) and answer.get("behavior") == "deny":
+                refused_by_user.add(str(answer.get("toolUseID") or answer.get("tool_use_id") or ""))
     calls: dict[str, dict] = {}
     out = []
     for event in events:
@@ -189,10 +204,12 @@ def blocked_tools(events: list[dict]) -> list[dict]:
             elif block.get("type") == "tool_result":
                 inner = block.get("content", "")
                 text = inner if isinstance(inner, str) else json.dumps(inner, default=str, ensure_ascii=False)
-                if _DENIED_RESULT_RE.search(text):
-                    call = calls.get(str(block.get("tool_use_id")), {})
+                tool_id = str(block.get("tool_use_id"))
+                by_user = tool_id in refused_by_user or "user doesn't want to proceed" in text
+                if _DENIED_RESULT_RE.search(text) and not by_user:
+                    call = calls.get(tool_id, {})
                     described = model.describe_action(str(call.get("name") or "?"), call.get("input"))
-                    out.append({"text": described["text"], "message": text[:200]})
+                    out.append({"text": described["text"], "message": _short(text)})
     return out
 
 

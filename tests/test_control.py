@@ -328,3 +328,25 @@ def test_call_stopped_by_the_guard_hook_is_reported_as_blocked():
     assert control.blocked_tools(events) == [
         {"text": "Bash: glab ci trigger prod_aoa_deploy", "message": reason}
     ]
+
+
+def test_call_refused_by_the_user_is_not_listed_as_blocked_by_policy():
+    refusal = "The user doesn't want to proceed with this tool use. The tool use was rejected."
+    answer = {"behavior": "deny", "message": "Denied by user", "toolUseID": "t1"}
+    events = [
+        tool_use("1", "t1", "glab ci trigger 4711"),
+        tool_request("2", "r1", tool_input={"command": "glab ci trigger 4711"}),
+        {"uuid": "3", "type": "control_response", "response": {"request_id": "r1", "response": answer}},
+        tool_result("4", "t1", refusal),
+    ]
+    assert control.blocked_tools(events) == []
+    assert control.denials(events) == [{"text": "Bash: glab ci trigger 4711", "message": "Denied by user"}]
+
+
+def test_blocked_message_drops_the_hook_prefix_and_ends_on_a_word():
+    reason = "PreToolUse:Bash hook error: Blocked by cc-tap: " + "word " * 100
+    events = [tool_use("1", "t1", "echo prod_aoa_deploy"), tool_result("2", "t1", reason)]
+    message = control.blocked_tools(events)[0]["message"]
+    assert message.startswith("Blocked by cc-tap: word")
+    assert message.endswith("word …")
+    assert len(message) <= 302

@@ -19,6 +19,7 @@ import sys
 
 from cc_tap import control, model
 from cc_tap.redact import redact_text
+from cc_tap.tail import state_path
 
 DENY, ASK = "deny", "ask"
 
@@ -127,6 +128,20 @@ def settings(config: dict, guard_command: str) -> dict:
     return {"permissions": {"deny": deny}, "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]}}
 
 
+def _api_session(local_id: str) -> str:
+    """The cc-tap session ID linked to a local Claude Code session, or '' if not linked yet."""
+    if not local_id:
+        return ""
+    try:
+        links = json.loads(state_path("links.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    for key, transcript in links.items() if isinstance(links, dict) else []:
+        if isinstance(transcript, str) and transcript.endswith(f"/{local_id}.jsonl"):
+            return f"session_{key}"
+    return ""
+
+
 def run(stdin_text: str, config: dict) -> str:
     """The hook's stdout for one invocation ('' means no decision)."""
     try:
@@ -139,8 +154,9 @@ def run(stdin_text: str, config: dict) -> str:
     decision, reason = decide(command, config)
     if decision is None:
         return ""
-    with contextlib.suppress(OSError):  # a full disk must not turn a block into an allow
-        model.audit("guard", str(payload.get("session_id") or ""), redact_text(command), decision)
+    with contextlib.suppress(OSError, ValueError):  # a logging failure must not turn a block into an allow
+        local_id = str(payload.get("session_id") or "")
+        model.audit("guard", _api_session(local_id), f"local={local_id} {redact_text(command)}", decision)
     output = {
         "hookEventName": "PreToolUse",
         "permissionDecision": decision,

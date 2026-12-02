@@ -100,8 +100,19 @@ def test_hook_output_format_and_audit(tmp_path, monkeypatch):
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert out["hookSpecificOutput"]["permissionDecisionReason"]
     entry = json.loads((tmp_path / "audit.jsonl").read_text())
-    assert (entry["tool"], entry["sid"], entry["result"]) == ("guard", "local-1", "deny")
-    assert entry["summary"] == "glab ci trigger prod_aoa_deploy"
+    assert (entry["tool"], entry["sid"], entry["result"]) == ("guard", "", "deny")
+    assert entry["summary"] == "local=local-1 glab ci trigger prod_aoa_deploy"
+
+
+def test_audit_names_the_cc_tap_session_when_it_is_linked_and_masks_secrets(tmp_path, monkeypatch):
+    monkeypatch.setenv("CC_TAP_STATE_DIR", str(tmp_path))
+    (tmp_path / "links.json").write_text(json.dumps({"01A": "/p/-w-infra/local-1.jsonl", "01B": "none:1"}))
+    token = "glpat-" + "AbCdEf0123456789xyz_"
+    guard.run(hook_input(f"GITLAB_TOKEN={token} glab ci trigger prod_aoa_deploy"), CONFIG)
+    entry = json.loads((tmp_path / "audit.jsonl").read_text())
+    assert entry["sid"] == "session_01A"
+    assert token not in entry["summary"]
+    assert "prod_aoa_deploy" in entry["summary"]
 
 
 def test_hook_is_silent_when_it_has_no_decision(tmp_path, monkeypatch):

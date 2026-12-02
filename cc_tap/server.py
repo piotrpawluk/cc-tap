@@ -666,6 +666,16 @@ def probe_events(sid: str, params: str = "") -> str:
     return _dumps([probe(v) for v in variants if v or len(variants) == 1], indent=2, default=str)
 
 
+def _audit_turn(tool: str, sid: str, result: dict) -> None:
+    """Record how a watched turn ended when a rule, a hook or the user stopped something in it."""
+    blocked = len(result.get("tools_blocked") or [])
+    denied = len(result.get("permission_denied") or [])
+    if blocked or denied or result.get("pending"):
+        waiting = " waiting_for_user" if result.get("pending") else ""
+        summary = f"turn: blocked_by_policy={blocked} denied_by_user={denied}{waiting}"
+        model.audit(tool, sid, summary, str(result.get("status")))
+
+
 def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool) -> str:
     sid = _resolve_sid(sid, "")
     if not text.strip():
@@ -710,6 +720,7 @@ def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool) 
         return _dumps({"message_id": message_id, "status": "sent"})
 
     result = control.wait_for_reply(client, full_id, cursor, timeout_s)
+    _audit_turn("send_message", full_id, result)
     return _dumps({"message_id": message_id, **result})
 
 
@@ -750,6 +761,7 @@ def _wait_session(sid: str, timeout_s: int, through_permission: bool) -> str:
         initial_events=control.current_turn(tail),
         stop_on_pending=not through_permission,
     )
+    _audit_turn("wait_session", full_id, result)
     return _dumps(result)
 
 
