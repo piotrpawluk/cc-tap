@@ -16,6 +16,8 @@ from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
 
+import requests
+
 from cc_tap.tail import CursorStore, state_path
 
 EDGE_BYTES = 2 * 1024 * 1024
@@ -199,3 +201,103 @@ def _epoch(iso: str) -> float:
         return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
     except (ValueError, AttributeError):
         return 0.0
+
+
+_UUID_FIELD_RE = re.compile(rb'"uuid":\s?"([0-9a-f-]{36})"')
+NEGATIVE_PREFIX = "none:"
+NEGATIVE_TTL_S = 24 * 3600
+CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def _uuids_in(path: Path) -> set[bytes]:
+    """Every value of a "uuid" field in a transcript."""
+    found: set[bytes] = set()
+    carry = b""
+    with path.open("rb") as f:
+        while chunk := f.read(CHUNK_BYTES):
+            data = carry + chunk
+            found.update(_UUID_FIELD_RE.findall(data))
+            carry = data[-64:]
+    return found
+
+
+def link_many(
+    client,
+    sessions: list[dict],
+    links: LinkStore,
+    cursors: CursorStore,
+    root: Path | None = None,
+    api_budget_s: float = 15.0,
+    scan_budget_s: float = 25.0,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[dict[str, dict], int]:
+    """Local details for many sessions at once: ({session id: details}, sessions still unresolved).
+
+    Sessions with a saved link cost nothing. For the others one page of events is fetched
+    each, then all transcripts are read once, newest first, looking for any of the collected
+    event IDs. Both phases are time-boxed; what does not fit is left for the next call. A
+    session whose events appear in no transcript is remembered as such for a day.
+    """
+    root = root or projects_dir()
+    result: dict[str, dict] = {}
+    todo: list[dict] = []
+    for session in sessions:
+        sid = session["id"]
+        saved = links.get(sid)
+        if saved and Path(saved).is_file():
+            result[sid] = {**read_local_info(Path(saved)), "transcript": saved, "linked_by": "saved"}
+        elif (
+            saved.startswith(NEGATIVE_PREFIX)
+            and time.time() - float(saved[len(NEGATIVE_PREFIX) :]) < NEGATIVE_TTL_S
+        ):
+            continue
+        else:
+            todo.append(session)
+    if not todo:
+        return result, 0
+
+    owner: dict[bytes, str] = {}
+    hinted: dict[Path, None] = {}
+    fetched: list[dict] = []
+    deadline = clock() + api_budget_s
+    for session in todo:
+        if clock() > deadline:
+            break
+        try:
+            page = client.get_events_page(session["id"], {"limit": 50}).get("data", [])
+        except requests.HTTPError:
+            continue
+        fetched.append(session)
+        for event_id in [e.get("uuid", "") for e in page] + [cursors.get(session["id"])]:
+            if event_id:
+                owner.setdefault(event_id.encode(), session["id"])
+        for encoded, local_id in _TASK_PATH_RE.findall(json.dumps(page, default=str)):
+            hinted[root / encoded / f"{local_id}.jsonl"] = None
+
+    unresolved = {s["id"] for s in fetched}
+    oldest = min((_epoch(s.get("created_at", "")) for s in fetched), default=0.0)
+    files = [p for p in hinted if p.is_file()]
+    files += (
+        [p for p in _transcripts(root) if p not in hinted and _mtime(p) >= oldest] if root.is_dir() else []
+    )
+    deadline = clock() + scan_budget_s
+    finished = True
+    for path in files:
+        if not unresolved:
+            break
+        if clock() > deadline:
+            finished = False
+            break
+        try:
+            matched = {owner[u] for u in _uuids_in(path) if u in owner} & unresolved
+        except OSError:
+            continue
+        for sid in matched:
+            links.set(sid, str(path))
+            result[sid] = {**read_local_info(path), "transcript": str(path), "linked_by": "event_id"}
+            unresolved.discard(sid)
+    if finished:
+        for sid in unresolved:
+            links.set(sid, f"{NEGATIVE_PREFIX}{time.time():.0f}")
+        unresolved = set()
+    return result, len(todo) - len(fetched) + len(unresolved)

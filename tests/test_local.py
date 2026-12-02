@@ -166,3 +166,71 @@ def test_unverified_link_is_not_saved(root, tmp_path):
 
     assert local_info(Page(), SID, links, cursors, root)["linked_by"] == "task_path_unverified"
     assert links.get(SID) == ""
+
+
+class Pages:
+    """Events endpoint returning a fixed first page per session."""
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.calls = []
+
+    def get_events_page(self, session_id, params=None):
+        self.calls.append(session_id)
+        return {"data": [{"uuid": u, "type": "user"} for u in self.pages[session_id]]}
+
+
+def uuid_line(uuid, cwd, branch="main"):
+    return json.dumps({"type": "user", "uuid": uuid, "cwd": cwd, "gitBranch": branch}, separators=(",", ":"))
+
+
+U1 = "11111111-1111-1111-1111-111111111111"
+U2 = "22222222-2222-2222-2222-222222222222"
+U3 = "33333333-3333-3333-3333-333333333333"
+
+
+@pytest.fixture
+def stores(tmp_path):
+    return LinkStore(tmp_path / "links.json"), CursorStore(tmp_path / "cursors.json")
+
+
+def test_link_many_links_several_sessions_in_one_pass(root, stores):
+    write(root, ENCODED, "t1", [uuid_line(U1, "/w/infra", "a")])
+    write(root, "-w-fb", "t2", [uuid_line(U2, "/w/fb", "b")])
+    sessions = [{"id": "session_A"}, {"id": "session_B"}, {"id": "session_C"}]
+    api = Pages({"session_A": [U1], "session_B": [U2], "session_C": [U3]})
+
+    result, pending = local.link_many(api, sessions, *stores, root)
+    assert pending == 0
+    assert result["session_A"]["cwd"] == "/w/infra"
+    assert result["session_B"]["branch"] == "b"
+    assert "session_C" not in result
+
+    api.calls.clear()
+    again, pending = local.link_many(api, sessions, *stores, root)
+    assert api.calls == []
+    assert again["session_A"]["linked_by"] == "saved"
+    assert pending == 0
+
+
+def test_link_many_shares_one_transcript_between_sessions(root, stores):
+    write(root, ENCODED, "t1", [uuid_line(U1, "/w/infra"), uuid_line(U2, "/w/infra")])
+    api = Pages({"session_A": [U1], "session_B": [U2]})
+    result, _ = local.link_many(api, [{"id": "session_A"}, {"id": "session_B"}], *stores, root)
+    assert result["session_A"]["transcript"] == result["session_B"]["transcript"]
+
+
+def test_link_many_leaves_the_rest_for_the_next_call_when_out_of_time(root, stores):
+    write(root, ENCODED, "t1", [uuid_line(U1, "/w/infra")])
+    write(root, "-w-fb", "t2", [uuid_line(U2, "/w/fb")])
+    sessions = [{"id": "session_A"}, {"id": "session_B"}]
+    api = Pages({"session_A": [U1], "session_B": [U2]})
+    ticks = iter(range(1000))
+
+    result, pending = local.link_many(api, sessions, *stores, root, api_budget_s=1, clock=lambda: next(ticks))
+    assert list(result) == ["session_A"]
+    assert pending == 1
+
+    result, pending = local.link_many(api, sessions, *stores, root)
+    assert set(result) == {"session_A", "session_B"}
+    assert pending == 0

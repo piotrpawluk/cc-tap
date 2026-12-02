@@ -14,6 +14,18 @@ MASK = "***REDACTED***"
 _SECRET_NAME = r"(?:api[_-]?key|key|token|secret|password|passwd|pass|pwd|hasło|haslo|credentials?)"  # noqa: S105
 _NAME_RE = re.compile(rf"(?i)^[\w.-]*{_SECRET_NAME}$")
 _NOT_SECRET_VALUES = {"true", "false", "null", "none", "yes", "no"}
+# Names that end in "key" but do not hold a secret.
+_NOT_SECRET_NAMES = {
+    "jira_key",
+    "issue_key",
+    "cache_key",
+    "primary_key",
+    "foreign_key",
+    "partition_key",
+    "sort_key",
+    "idempotency_key",
+    "public_key",
+}
 
 _TOKEN_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL),
@@ -91,7 +103,7 @@ def _mask_near_hints(text: str) -> str:
 
 
 def _assign(match: re.Match) -> str:
-    if match.group(3).lower() in _NOT_SECRET_VALUES:
+    if match.group(3).lower() in _NOT_SECRET_VALUES or match.group(1).lower() in _NOT_SECRET_NAMES:
         return match.group(0)
     return f"{match.group(1)}{match.group(2)}{MASK}"
 
@@ -116,7 +128,10 @@ def redact(value: Any) -> Any:
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
-            if isinstance(key, str) and _NAME_RE.match(key) and isinstance(item, str | int | float) and item:
+            secret_name = (
+                isinstance(key, str) and _NAME_RE.match(key) and key.lower() not in _NOT_SECRET_NAMES
+            )
+            if secret_name and isinstance(item, str | int | float) and item:
                 out[key] = MASK
             else:
                 out[key] = redact(item)

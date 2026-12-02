@@ -58,12 +58,21 @@ Add to `claude_desktop_config.json`:
 
 | Tool | Description |
 |------|-------------|
-| `list_sessions` | List all CC sessions (optionally filter by status) |
-| `get_session_info` | Get details about a specific session |
-| `read_session` | Read recent conversation from a session |
-| `get_session_events` | Get raw events, optionally filtered by type |
+| `list_sessions` | Sessions as JSON objects: `sid`, `title`, `origin`, `status`, `cwd`, `branch`, `worktree`, `last_activity_at`, `pending`, `meta`. Filters: `status`, `cwd_prefix`, `jira_key`, `query`, `updated_after`, `origin`; paging with `limit` and `cursor` |
+| `board` | Compact overview, one row per session, grouped by Jira key |
+| `get_session` | One session object plus model, token usage and its local transcript |
+| `set_meta` | Set `jira_key`, `stage`, `mr_url` of a session (stored locally, audited) |
+| `read_session` | Recent conversation; `before` (event ID or ISO time) reaches older parts, `max_chars` bounds the size |
 | `send_message` | Send a message to a CC session (fire and forget) |
 | `send_and_wait` | Send a message and wait for the full response |
+| `get_session_events`, `list_sessions_raw`, `probe_events` | Diagnostics: raw events and raw API objects |
+
+The session ID parameter is `sid`. Recognisable secrets in results are masked as `***REDACTED***`;
+this is pattern matching, not a guarantee.
+
+Working directory and branch of a local session come from Claude Code's transcript in
+`~/.claude/projects`, because the session API does not report them. cc-tap keeps its own state
+(read positions, transcript links, meta, audit log) in `~/.cc-tap`, or in `CC_TAP_STATE_DIR`.
 
 ## How it works
 

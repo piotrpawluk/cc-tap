@@ -77,7 +77,7 @@ def text(result):
 
 
 @pytest.mark.parametrize("param", ["sid", "session_id"])
-@pytest.mark.parametrize("tool", ["get_session_info", "read_session", "get_session_events"])
+@pytest.mark.parametrize("tool", ["read_session", "get_session_events"])
 def test_session_id_accepted_under_both_names(fake, tool, param):
     call(tool, {param: SID})
     assert fake.seen == [SID]
@@ -94,13 +94,13 @@ def test_no_tool_requires_session_id():
 
 
 def test_list_sessions_raw_returns_unprocessed_objects(fake):
-    out = json.loads(text(call("list_sessions", {"raw": True, "full": True})))
+    out = json.loads(text(call("list_sessions_raw", {"full": True})))
     assert out["sessions"] == RAW["data"]
     assert out["api_page"] == {"has_more": False, "count": 2}
 
 
 def test_list_sessions_raw_omits_bulky_and_sensitive_fields_by_default(fake):
-    first = json.loads(text(call("list_sessions", {"raw": True})))["sessions"][0]
+    first = json.loads(text(call("list_sessions_raw", {})))["sessions"][0]
     assert first["session_context"] == {"cwd": "/w/infra", "mcp_config": "<omitted>"}
     assert first["external_metadata"] == {
         "permission_mode_device_proof": "<omitted>",
@@ -109,14 +109,14 @@ def test_list_sessions_raw_omits_bulky_and_sensitive_fields_by_default(fake):
 
 
 def test_list_sessions_raw_query_matches_title_or_id(fake):
-    by_title = json.loads(text(call("list_sessions", {"raw": True, "query": "infra"})))
-    by_id = json.loads(text(call("list_sessions", {"raw": True, "query": "4aGn"})))
+    by_title = json.loads(text(call("list_sessions_raw", {"query": "infra"})))
+    by_id = json.loads(text(call("list_sessions_raw", {"query": "4aGn"})))
     assert [s["id"] for s in by_title["sessions"]] == [SID]
     assert [s["id"] for s in by_id["sessions"]] == ["session_01KfYqc1hzxuRoQ3rp4b4aGn"]
 
 
 def test_list_sessions_raw_applies_filter_and_limit(fake):
-    out = json.loads(text(call("list_sessions", {"raw": True, "status_filter": "active", "limit": 1})))
+    out = json.loads(text(call("list_sessions_raw", {"status_filter": "active", "limit": 1})))
     assert out["matched"] == 1
     assert [s["id"] for s in out["sessions"]] == [SID]
 
@@ -302,24 +302,163 @@ def test_labels_keep_their_timestamp_whatever_the_text_says(fake, stamp, body):
     assert f"[USER {stamp}] {body}" in out
 
 
-def test_get_session_info_adds_local_block_for_local_sessions_only(fake, monkeypatch):
-    monkeypatch.setattr(
-        server,
-        "local_info",
-        lambda c, sid, links, cursors, created_at="": {"cwd": "/w/infra", "branch": "main"},
-    )
-    monkeypatch.setattr(fake, "get_session", lambda sid: {"id": sid, "environment_kind": "bridge"})
-    assert json.loads(text(call("get_session_info", {"sid": SID})))["local"] == {
-        "cwd": "/w/infra",
-        "branch": "main",
-    }
-
-    monkeypatch.setattr(fake, "get_session", lambda sid: {"id": sid, "environment_kind": "anthropic_cloud"})
-    assert "local" not in json.loads(text(call("get_session_info", {"sid": SID})))
-
-
-def test_session_url_is_omitted(fake, monkeypatch):
+def test_session_url_is_omitted(fake):
     url = "https://claude.ai/code/" + "cshk_" + "01RiC13FpSVnVUEYVNWah9hPsecretsuffix"
-    monkeypatch.setattr(fake, "get_session", lambda sid: {"id": sid, "session_url": url})
-    out = text(call("get_session_info", {"sid": SID}))
+    RAW["data"][0]["session_url"] = url
+    try:
+        out = text(call("list_sessions_raw", {}))
+    finally:
+        del RAW["data"][0]["session_url"]
     assert "cshk_" not in out
+
+
+SESSIONS = [
+    {
+        "id": "session_01A",
+        "title": "service-account-jira-auth",
+        "environment_kind": "bridge",
+        "connection_status": "connected",
+        "session_status": "idle",
+        "status_bucket": "blocked",
+        "updated_at": "2999-01-03T00:00:00Z",
+        "post_turn_summary": {"needs_action": "Approve deploy to QA", "status_detail": "PC-866 MR open"},
+    },
+    {
+        "id": "session_01B",
+        "title": "posts",
+        "environment_kind": "bridge",
+        "connection_status": "disconnected",
+        "session_status": "archived",
+        "updated_at": "2999-01-02T00:00:00Z",
+    },
+    {
+        "id": "session_01C",
+        "title": "cloud thing",
+        "environment_kind": "anthropic_cloud",
+        "session_status": "idle",
+        "updated_at": "2999-01-01T00:00:00Z",
+    },
+    {
+        "id": "session_01D",
+        "title": "old local",
+        "environment_kind": "bridge",
+        "connection_status": "disconnected",
+        "session_status": "idle",
+        "updated_at": "2020-01-01T00:00:00Z",
+    },
+]
+LOCAL = {
+    "session_01A": {"cwd": "/w/infra", "branch": "feature/PC-866"},
+    "session_01B": {"cwd": "/w/fb", "branch": "main"},
+}
+
+
+@pytest.fixture
+def v2(fake, monkeypatch, tmp_path):
+    monkeypatch.setenv("CC_TAP_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(fake, "list_sessions_raw", lambda: {"data": SESSIONS})
+    monkeypatch.setattr(
+        fake,
+        "get_session",
+        lambda sid: next(s for s in SESSIONS if s["id"].endswith(sid.replace("session_", ""))),
+    )
+    fake.unlinked = 0
+
+    def many(client, sessions, links, cursors):
+        return {s["id"]: LOCAL[s["id"]] for s in sessions if s["id"] in LOCAL}, fake.unlinked
+
+    monkeypatch.setattr(server, "link_many", many)
+    monkeypatch.setattr(server, "local_info", lambda c, sid, links, cursors, created_at="": LOCAL.get(sid))
+    return fake
+
+
+def listed(args=None):
+    return json.loads(text(call("list_sessions", args or {})))
+
+
+def test_list_sessions_defaults_to_recent_local_sessions(v2):
+    out = listed()
+    assert [s["sid"] for s in out["sessions"]] == ["session_01A", "session_01B"]
+    assert out["total"] == 2
+    assert out["next_cursor"] is None
+    first = out["sessions"][0]
+    assert first["cwd"] == "/w/infra"
+    assert first["branch"] == "feature/PC-866"
+    assert first["status"] == "waiting_permission"
+    assert first["origin"] == "local"
+    assert first["meta"]["jira_key"] == "PC-866"
+    assert out["sessions"][1]["status"] == "offline"
+
+
+def test_list_sessions_filters(v2):
+    assert [s["sid"] for s in listed({"cwd_prefix": "/w/infra"})["sessions"]] == ["session_01A"]
+    assert listed({"cwd_prefix": "/w/inf"})["sessions"] == []
+    assert [s["sid"] for s in listed({"status": ["offline"]})["sessions"]] == ["session_01B"]
+    assert [s["sid"] for s in listed({"jira_key": "PC-866"})["sessions"]] == ["session_01A"]
+    assert [s["sid"] for s in listed({"query": "POSTS"})["sessions"]] == ["session_01B"]
+    assert [s["sid"] for s in listed({"origin": "cloud"})["sessions"]] == ["session_01C"]
+    assert listed({"origin": "all", "updated_after": "1970-01-01"})["total"] == 4
+
+
+def test_list_sessions_pages_without_gaps_or_duplicates(v2):
+    args = {"origin": "all", "updated_after": "1970-01-01", "limit": 3}
+    first = listed(args)
+    second = listed({**args, "cursor": first["next_cursor"]})
+    sids = [s["sid"] for s in first["sessions"] + second["sessions"]]
+    assert sorted(sids) == ["session_01A", "session_01B", "session_01C", "session_01D"]
+    assert second["next_cursor"] is None
+
+
+def test_list_sessions_reports_pending_linking_and_bad_arguments(v2):
+    v2.unlinked = 2
+    assert listed()["linking_pending"] == 2
+    assert listed({"status": ["bogus"]})["error"]["code"] == "invalid_argument"
+    assert listed({"updated_after": "yesterday"})["error"]["code"] == "invalid_argument"
+
+
+def test_set_meta_then_board(v2, tmp_path):
+    out = json.loads(text(call("set_meta", {"sid": "01A", "stage": "mr_open", "mr_url": "https://gl/mr/1"})))
+    assert out["meta"]["stage"] == "mr_open"
+    assert out["meta"]["jira_key"] == "PC-866"
+    assert json.loads((tmp_path / "audit.jsonl").read_text())["tool"] == "set_meta"
+
+    raw_board = text(call("board", {}))
+    rows = json.loads(raw_board)["rows"]
+    assert rows[0] == {
+        "jira_key": "PC-866",
+        "stage": "mr_open",
+        "status": "waiting_permission",
+        "sid": "session_01A",
+        "pending": "Approve deploy to QA",
+        "mr_url": "https://gl/mr/1",
+    }
+    assert rows[1]["title"] == "posts"
+    assert len(raw_board) < 2000
+
+    assert (
+        json.loads(text(call("set_meta", {"sid": "01A", "stage": "nope"})))["error"]["code"]
+        == "invalid_argument"
+    )
+    cleared = json.loads(text(call("set_meta", {"sid": "01A", "mr_url": "-"})))
+    assert cleared["meta"]["mr_url"] is None
+
+
+def test_get_session_returns_the_session_object_with_details(v2):
+    out = json.loads(text(call("get_session", {"sid": "01A"})))
+    assert out["sid"] == "session_01A"
+    assert out["cwd"] == "/w/infra"
+    assert out["api"]["status_bucket"] == "blocked"
+    assert "model" in out
+    assert "usage" in out
+
+
+def test_get_session_maps_missing_session_to_not_found(v2, monkeypatch):
+    import requests
+
+    def missing(sid):
+        response = requests.Response()
+        response.status_code = 404
+        raise requests.HTTPError(response=response)
+
+    monkeypatch.setattr(v2, "get_session", missing)
+    assert json.loads(text(call("get_session", {"sid": "01Z"})))["error"]["code"] == "not_found"

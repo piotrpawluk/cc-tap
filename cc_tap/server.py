@@ -1,18 +1,23 @@
 """MCP server exposing Claude Code session tools."""
 
 import argparse
+import functools
 import json
 import logging
+import os
 import re
 import threading
 import time
+from datetime import UTC, datetime
+from pathlib import Path
 
 import requests as req_lib
 from mcp.server.fastmcp import FastMCP
 
+from cc_tap import model
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
-from cc_tap.local import LinkStore, local_info
+from cc_tap.local import LinkStore, link_many, local_info, read_local_info
 from cc_tap.redact import redact, redact_text
 from cc_tap.tail import CursorStore, extend_back, read_tail
 
@@ -221,67 +226,254 @@ def _matches_status(status: str, status_filter: str) -> bool:
     return not status_filter or status == status_filter
 
 
+DEFAULT_RECENT_DAYS = 14
+
+
+class ToolError(Exception):
+    """An error with the fixed shape {code, message, hint}."""
+
+    def __init__(self, code: str, message: str, hint: str = ""):
+        super().__init__(message)
+        self.code, self.message, self.hint = code, message, hint
+
+
+def _error(code: str, message: str, hint: str = "") -> str:
+    return _dumps({"error": {"code": code, "message": message, "hint": hint}})
+
+
+def _errors(fn):
+    """Turn failures of a tool into the fixed error shape instead of an exception."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ToolError as e:
+            return _error(e.code, e.message, e.hint)
+        except ValueError as e:
+            return _error("invalid_argument", str(e))
+        except req_lib.HTTPError as e:
+            status = e.response.status_code if e.response is not None else None
+            if status == 404:
+                return _error("not_found", "No such session.", "Check the sid with list_sessions.")
+            return _error(
+                "bridge_error",
+                f"Session API answered HTTP {status}.",
+                "Try again; if it persists, the API changed.",
+            )
+        except (req_lib.RequestException, RuntimeError) as e:
+            return _error("bridge_error", str(e), "Check the network and 'claude /login' on this machine.")
+
+    return wrapper
+
+
+def _raw_sessions() -> list[dict]:
+    return _with_retry(lambda c: c.list_sessions_raw()).get("data", [])
+
+
+def _session_objects(origin: str, updated_after: str) -> tuple[list[dict], int]:
+    """Session objects, newest activity first, and how many local ones still await linking."""
+    raws = [r for r in _raw_sessions() if origin == "all" or model.origin(r) == origin]
+    if updated_after:
+        try:
+            cutoff = (
+                datetime.fromisoformat(updated_after.replace("Z", "+00:00")).replace(tzinfo=UTC).timestamp()
+            )
+        except ValueError:
+            raise ValueError(f"updated_after is not an ISO date or time: {updated_after!r}") from None
+    else:
+        cutoff = time.time() - DEFAULT_RECENT_DAYS * 86400
+    raws = [r for r in raws if model.epoch(r.get("updated_at", "")) >= cutoff]
+
+    local_raws = [r for r in raws if model.origin(r) == "local"]
+    local, unlinked = _with_retry(lambda c: link_many(c, local_raws, LinkStore(), CursorStore()))
+    meta = model.MetaStore()
+    sessions = [model.build(r, local.get(r["id"]), meta.get(r["id"])) for r in raws]
+    sessions.sort(key=lambda s: s["last_activity_at"] or "", reverse=True)
+    return sessions, unlinked
+
+
+def _under(cwd: str | None, prefix: str) -> bool:
+    if not prefix:
+        return True
+    prefix = os.path.abspath(os.path.expanduser(prefix))
+    return bool(cwd) and (cwd == prefix or cwd.startswith(prefix.rstrip("/") + "/"))
+
+
 @mcp.tool()
+@_errors
 def list_sessions(
-    status_filter: str = "", raw: bool = False, limit: int = 10, query: str = "", full: bool = False
+    status: list[str] | None = None,
+    cwd_prefix: str = "",
+    jira_key: str = "",
+    query: str = "",
+    updated_after: str = "",
+    origin: str = "local",
+    limit: int = 50,
+    cursor: str = "",
 ) -> str:
-    """List all Claude Code sessions.
+    """List Claude Code sessions as JSON objects with cwd, branch, status and Jira key.
+
+    By default only local (Remote Control) sessions active in the last 14 days are listed.
+    A local session whose process is not running has status 'offline'.
 
     Args:
-        status_filter: Optional filter — 'active' (non-archived), 'running', 'idle', or '' for all.
-        raw: If true, return the unprocessed session objects from the API as JSON.
-        limit: With raw, the maximum number of session objects to return (default 10, 0 for all).
-        query: With raw, keep only sessions whose ID or title contains this text (case-insensitive).
-        full: With raw, keep bulky and sensitive fields (mcp_config, device proof) instead of omitting them.
+        status: Keep only these statuses: running, idle, waiting_question, waiting_permission,
+            error, offline, archived.
+        cwd_prefix: Keep only sessions whose working directory is this directory or below it.
+        jira_key: Keep only sessions for this issue key (e.g. 'PC-866').
+        query: Keep only sessions whose title or sid contains this text (case-insensitive).
+        updated_after: ISO date or time; replaces the default 14-day window ('1970-01-01' for all).
+        origin: 'local' (default), 'cloud' or 'all'.
+        limit: Page size (default 50).
+        cursor: 'next_cursor' of the previous page.
     """
-    if raw:
-        payload = _with_retry(lambda c: c.list_sessions_raw())
-        data = [
-            s
-            for s in payload.get("data", [])
-            if _matches_status(s.get("session_status", ""), status_filter) and _matches_query(s, query)
-        ]
-        api_page = {k: v for k, v in payload.items() if k != "data"}
-        api_page["count"] = len(payload.get("data", []))
-        shown = data[:limit] if limit > 0 else data
-        if not full:
-            shown = [_slim(s) for s in shown]
-        return _dumps(
-            {"matched": len(data), "returned": len(shown), "api_page": api_page, "sessions": shown},
-            indent=2,
-            default=str,
+    if origin not in ("local", "cloud", "all"):
+        raise ValueError("origin must be 'local', 'cloud' or 'all'")
+    unknown = set(status or []) - set(model.STATUSES)
+    if unknown:
+        raise ValueError(f"unknown status: {sorted(unknown)}; allowed: {list(model.STATUSES)}")
+    sessions, unlinked = _session_objects(origin, updated_after)
+    q = query.lower()
+    sessions = [
+        s
+        for s in sessions
+        if (not status or s["status"] in status)
+        and _under(s["cwd"], cwd_prefix)
+        and (not jira_key or s["meta"]["jira_key"] == jira_key)
+        and (not q or q in s["title"].lower() or q in s["sid"].lower())
+    ]
+    start = int(cursor) if cursor.isdigit() else 0
+    page = sessions[start : start + max(limit, 1)]
+    more = start + len(page) < len(sessions)
+    out = {"sessions": page, "next_cursor": str(start + len(page)) if more else None, "total": len(sessions)}
+    if unlinked:
+        out["linking_pending"] = unlinked
+        out["note"] = (
+            f"{unlinked} local session(s) not yet matched to a transcript (cwd unknown); call again."
         )
-
-    sessions = _with_retry(lambda c: c.list_sessions())
-    sessions = [s for s in sessions if _matches_status(s.status, status_filter)]
-
-    lines = [f"Found {len(sessions)} session(s):\n"]
-    for s in sessions[:30]:
-        lines.append(f"- [{s.status}] {s.title}  (id: {s.id})")
-    if len(sessions) > 30:
-        lines.append(f"  ... and {len(sessions) - 30} more")
-    return redact_text("\n".join(lines))
+    return _dumps(out)
 
 
 @mcp.tool()
-def get_session_info(sid: str = "", session_id: str = "") -> str:
-    """Get details about a specific Claude Code session.
+@_errors
+def board(cwd_prefix: str = "", updated_after: str = "") -> str:
+    """Compact daily overview: one row per session, grouped by Jira key.
 
-    For a local (Remote Control) session the result gains a 'local' block with the working
-    directory, git branch and worktree, read from the session's transcript on this machine.
+    Args:
+        cwd_prefix: Keep only sessions whose working directory is this directory or below it.
+        updated_after: ISO date or time; replaces the default 14-day window.
+    """
+    sessions, unlinked = _session_objects("local", updated_after)
+    rows = []
+    for s in sessions:
+        if not _under(s["cwd"], cwd_prefix):
+            continue
+        row = {
+            "jira_key": s["meta"]["jira_key"],
+            "stage": s["meta"]["stage"],
+            "status": s["status"],
+            "sid": s["sid"],
+        }
+        if not row["jira_key"]:
+            row["title"] = s["title"][:40]
+        if s["pending"]:
+            row["pending"] = s["pending"]["text"][:80]
+        if s["meta"]["mr_url"]:
+            row["mr_url"] = s["meta"]["mr_url"]
+        rows.append(row)
+    rows.sort(key=lambda r: (r["jira_key"] is None, r["jira_key"] or ""))
+    out: dict = {"rows": rows}
+    if unlinked:
+        out["linking_pending"] = unlinked
+    return json.dumps(redact(out), separators=(",", ":"), default=str)
+
+
+@mcp.tool()
+@_errors
+def get_session(sid: str) -> str:
+    """Full details of one session: the session object plus model, token usage and local transcript.
 
     Args:
         sid: The session ID (with or without 'session_' prefix).
-        session_id: Deprecated alias of sid.
     """
-    session_id = _resolve_sid(sid, session_id)
-    s = _slim(_with_retry(lambda c: c.get_session(session_id)))
-    if s.get("environment_kind") == "bridge":
-        created_at = s.get("created_at", "")
-        s["local"] = _with_retry(
-            lambda c: local_info(c, session_id, LinkStore(), CursorStore(), created_at=created_at)
+    sid = _resolve_sid(sid, "")
+    raw = _with_retry(lambda c: c.get_session(sid))
+    local = None
+    if model.origin(raw) == "local":
+        created_at = raw.get("created_at", "")
+        full_id = raw.get("id", sid)
+        local = _with_retry(
+            lambda c: local_info(c, full_id, LinkStore(), CursorStore(), created_at=created_at)
         )
-    return _dumps(s, indent=2)
+    ext = raw.get("external_metadata") or {}
+    out = model.build(raw, local, model.MetaStore().get(raw.get("id", sid)))
+    out["model"] = ext.get("last_served_model") or ext.get("model") or raw.get("configured_model")
+    out["usage"] = ext.get("usage")
+    out["context_usage"] = ext.get("context_usage")
+    out["api"] = {
+        k: raw.get(k)
+        for k in ("session_status", "status_bucket", "connection_status", "updated_at", "environment_kind")
+    }
+    if local:
+        out["local"] = {
+            k: local.get(k) for k in ("transcript", "local_session_id", "transcript_modified_at", "linked_by")
+        }
+    return _dumps(out)
+
+
+@mcp.tool()
+@_errors
+def set_meta(sid: str, jira_key: str = "", stage: str = "", mr_url: str = "") -> str:
+    """Set orchestration data of a session. Only the fields given are changed; '-' clears a field.
+
+    Args:
+        sid: The session ID (with or without 'session_' prefix).
+        jira_key: Issue key, e.g. 'PC-866'.
+        stage: One of analysis, spec_ready, dev, mr_open, merged, deployed_qa, done.
+        mr_url: URL of the merge request.
+    """
+    sid = _resolve_sid(sid, "")
+    if stage and stage != "-" and stage not in model.STAGES:
+        raise ValueError(f"unknown stage {stage!r}; allowed: {list(model.STAGES)}")
+    raw = _with_retry(lambda c: c.get_session(sid))
+    store = model.MetaStore()
+    meta = store.get(raw["id"])
+    changes = {k: v for k, v in (("jira_key", jira_key), ("stage", stage), ("mr_url", mr_url)) if v}
+    for key, value in changes.items():
+        if value == "-":
+            meta.pop(key, None)
+        else:
+            meta[key] = value
+    store.set(raw["id"], meta)
+    model.audit("set_meta", raw["id"], json.dumps(changes, ensure_ascii=False), "ok")
+    local = model.origin(raw) == "local" and LinkStore().get(raw["id"])
+    info = {**read_local_info(Path(local)), "transcript": local} if local and Path(local).is_file() else None
+    return _dumps(model.build(raw, info, meta))
+
+
+@mcp.tool()
+def list_sessions_raw(status_filter: str = "", limit: int = 10, query: str = "", full: bool = False) -> str:
+    """Diagnostic: unprocessed session objects from the API.
+
+    Args:
+        status_filter: 'active' (non-archived), an API session_status, or '' for all.
+        limit: Maximum number of session objects to return (default 10, 0 for all).
+        query: Keep only sessions whose ID or title contains this text (case-insensitive).
+        full: Keep bulky and sensitive fields (mcp_config, device proof) instead of omitting them.
+    """
+    payload = _with_retry(lambda c: c.list_sessions_raw())
+    data = [
+        s
+        for s in payload.get("data", [])
+        if _matches_status(s.get("session_status", ""), status_filter) and _matches_query(s, query)
+    ]
+    api_page = {k: v for k, v in payload.items() if k != "data"}
+    api_page["count"] = len(payload.get("data", []))
+    shown = data[:limit] if limit > 0 else data
+    if not full:
+        shown = [_slim(s) for s in shown]
+    return _dumps({"matched": len(data), "returned": len(shown), "api_page": api_page, "sessions": shown})
 
 
 @mcp.tool()

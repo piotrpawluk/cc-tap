@@ -129,3 +129,8 @@ def test_login_slash_password_lines_after_a_creds_heading_are_masked():
 def test_identifiers_near_a_credentials_hint_are_not_masked(word):
     text = f"login flow fixed, see <id>{word}</id> and {word} for details"
     assert redact_text(text) == text
+
+
+def test_issue_keys_are_not_secrets():
+    assert redact({"jira_key": "PC-866", "api_key": "abcd1234"}) == {"jira_key": "PC-866", "api_key": MASK}
+    assert redact_text('jira_key: PC-866, "jira_key": "PC-866"') == 'jira_key: PC-866, "jira_key": "PC-866"'
