@@ -78,6 +78,31 @@ def _resolve_sid(sid: str, session_id: str) -> str:
     return value
 
 
+def _slim(session: dict) -> dict:
+    """Drop bulky or sensitive parts of a raw session object."""
+    out = dict(session)
+    ctx = dict(out.get("session_context") or {})
+    for key in ("mcp_config", "environment_variables"):
+        if key in ctx:
+            ctx[key] = "<omitted>"
+    if ctx:
+        out["session_context"] = ctx
+    ext = dict(out.get("external_metadata") or {})
+    for key in ("permission_mode_device_proof", "turn_handoff", "post_turn_summary"):
+        if key in ext:
+            ext[key] = "<omitted>"
+    if ext:
+        out["external_metadata"] = ext
+    return out
+
+
+def _matches_query(session: dict, query: str) -> bool:
+    if not query:
+        return True
+    q = query.lower()
+    return q in session.get("id", "").lower() or q in (session.get("title") or "").lower()
+
+
 def _matches_status(status: str, status_filter: str) -> bool:
     if status_filter == "active":
         return status != "archived"
@@ -85,23 +110,32 @@ def _matches_status(status: str, status_filter: str) -> bool:
 
 
 @mcp.tool()
-def list_sessions(status_filter: str = "", raw: bool = False, limit: int = 10) -> str:
+def list_sessions(
+    status_filter: str = "", raw: bool = False, limit: int = 10, query: str = "", full: bool = False
+) -> str:
     """List all Claude Code sessions.
 
     Args:
         status_filter: Optional filter — 'active' (non-archived), 'running', 'idle', or '' for all.
         raw: If true, return the unprocessed session objects from the API as JSON.
         limit: With raw, the maximum number of session objects to return (default 10, 0 for all).
+        query: With raw, keep only sessions whose ID or title contains this text (case-insensitive).
+        full: With raw, keep bulky and sensitive fields (mcp_config, device proof) instead of omitting them.
     """
     if raw:
         payload = _with_retry(lambda c: c.list_sessions_raw())
         data = [
-            s for s in payload.get("data", []) if _matches_status(s.get("session_status", ""), status_filter)
+            s
+            for s in payload.get("data", [])
+            if _matches_status(s.get("session_status", ""), status_filter) and _matches_query(s, query)
         ]
-        envelope = {k: v for k, v in payload.items() if k != "data"}
+        api_page = {k: v for k, v in payload.items() if k != "data"}
+        api_page["count"] = len(payload.get("data", []))
         shown = data[:limit] if limit > 0 else data
+        if not full:
+            shown = [_slim(s) for s in shown]
         return json.dumps(
-            {"matched": len(data), "returned": len(shown), "envelope": envelope, "sessions": shown},
+            {"matched": len(data), "returned": len(shown), "api_page": api_page, "sessions": shown},
             indent=2,
             default=str,
         )

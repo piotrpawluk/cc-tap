@@ -10,7 +10,13 @@ from cc_tap import server
 SID = "session_01KfYqc1hzxuRoQ3rp4b4aGm"
 RAW = {
     "data": [
-        {"id": SID, "session_status": "idle", "session_context": {"cwd": "/w/infra"}},
+        {
+            "id": SID,
+            "title": "Infra work",
+            "session_status": "idle",
+            "session_context": {"cwd": "/w/infra", "mcp_config": {"big": 1}},
+            "external_metadata": {"permission_mode_device_proof": "x", "usage": {"cost_usd": 1}},
+        },
         {"id": "session_01KfYqc1hzxuRoQ3rp4b4aGn", "session_status": "archived"},
     ],
     "has_more": False,
@@ -67,9 +73,25 @@ def test_no_tool_requires_session_id():
 
 
 def test_list_sessions_raw_returns_unprocessed_objects(fake):
-    out = json.loads(text(call("list_sessions", {"raw": True})))
+    out = json.loads(text(call("list_sessions", {"raw": True, "full": True})))
     assert out["sessions"] == RAW["data"]
-    assert out["envelope"] == {"has_more": False}
+    assert out["api_page"] == {"has_more": False, "count": 2}
+
+
+def test_list_sessions_raw_omits_bulky_and_sensitive_fields_by_default(fake):
+    first = json.loads(text(call("list_sessions", {"raw": True})))["sessions"][0]
+    assert first["session_context"] == {"cwd": "/w/infra", "mcp_config": "<omitted>"}
+    assert first["external_metadata"] == {
+        "permission_mode_device_proof": "<omitted>",
+        "usage": {"cost_usd": 1},
+    }
+
+
+def test_list_sessions_raw_query_matches_title_or_id(fake):
+    by_title = json.loads(text(call("list_sessions", {"raw": True, "query": "infra"})))
+    by_id = json.loads(text(call("list_sessions", {"raw": True, "query": "4aGn"})))
+    assert [s["id"] for s in by_title["sessions"]] == [SID]
+    assert [s["id"] for s in by_id["sessions"]] == ["session_01KfYqc1hzxuRoQ3rp4b4aGn"]
 
 
 def test_list_sessions_raw_applies_filter_and_limit(fake):
