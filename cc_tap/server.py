@@ -746,7 +746,11 @@ def _start_session(
     if not prompt.strip():
         raise ValueError("prompt is empty")
     if permission_mode not in control.permission_modes(config):
-        raise ValueError(f"permission_mode must be one of {list(control.permission_modes(config))}")
+        raise ToolError(
+            "invalid_argument",
+            f"permission_mode must be one of {list(control.permission_modes(config))}",
+            "Modes that skip prompts are never offered; 'auto' needs allow_auto_mode in ~/.cc-tap/config.json.",
+        )
     path = control.resolve_allowed_dir(config, cwd)
     if path is None:
         raise ToolError(
