@@ -644,3 +644,28 @@ def test_start_session_respects_the_running_limit(actions, starting):
     second = tool("start_session", {"cwd": str(starting), "prompt": "two", "title": "second"})
     assert second["error"]["code"] == "limit_reached"
     assert len(actions.launched) == 1
+
+
+def test_get_session_events_drops_bulky_client_answers_but_keeps_permission_answers(fake):
+    usage = {
+        "type": "control_response",
+        "response": {"request_id": "u", "response": {"agents": ["a" * 50] * 100}},
+    }
+    deny = {"type": "control_response", "response": {"request_id": "r", "response": {"behavior": "deny"}}}
+    init = {"type": "system", "subtype": "init", "skills": ["s" * 40] * 100, "cwd": ""}
+    fake.tail_events = [usage, deny, init]
+    events = json.loads(text(call("get_session_events", {"sid": SID})))["events"]
+    assert events[0]["response"]["response"].startswith("<omitted ")
+    assert events[1]["response"]["response"] == {"behavior": "deny"}
+    assert events[2]["skills"] == "<omitted list of 100 items>"
+    full = json.loads(text(call("get_session_events", {"sid": SID, "full": True})))["events"]
+    assert len(full[0]["response"]["response"]["agents"]) == 100
+
+
+def test_get_session_events_respects_max_chars(fake):
+    fake.tail_events = [
+        {"uuid": str(i), "type": "user", "message": {"content": "x" * 400}} for i in range(10)
+    ]
+    out = json.loads(text(call("get_session_events", {"sid": SID, "max_chars": 1500})))
+    assert [e["uuid"] for e in out["events"]] == ["7", "8", "9"]
+    assert out["omitted_for_size"] == 7

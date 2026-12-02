@@ -118,6 +118,47 @@ def _assistant_text(event: dict) -> str:
     return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
 
 
+def _tools_used(event: dict) -> list[str]:
+    if event.get("type") != "assistant" or event.get("parent_tool_use_id"):
+        return []
+    content = (event.get("message") or {}).get("content", [])
+    if not isinstance(content, list):
+        return []
+    return [str(b.get("name")) for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
+
+
+def denials(events: list[dict]) -> list[dict]:
+    """Permission requests the user answered with 'deny', as {text, message}."""
+    requests_by_id = {
+        _request_id(e): e
+        for e in events
+        if e.get("type") == "control_request" and (e.get("request") or {}).get("subtype") == "can_use_tool"
+    }
+    out = []
+    for event in events:
+        if event.get("type") != "control_response":
+            continue
+        answer = (event.get("response") or {}).get("response")
+        if isinstance(answer, dict) and answer.get("behavior") == "deny":
+            asked = requests_by_id.get(_request_id(event))
+            text = describe_pending(asked)["text"] if asked else str(answer.get("tool_name") or "?")
+            out.append({"text": text, "message": str(answer.get("message") or "")})
+    return out
+
+
+def _outcome(events: list[dict], tools: list[str]) -> dict:
+    """What happened during the turn besides the text: tools called and requests denied.
+
+    A session can also decline on its own (for instance, to repeat something the user just
+    denied). That shows only in its reply; an empty tools_used is the hint to read it closely.
+    """
+    out: dict = {"tools_used": list(dict.fromkeys(tools))}
+    denied = denials(events)
+    if denied:
+        out["permission_denied"] = denied
+    return out
+
+
 def _joined(texts: list[str]) -> str:
     text = "\n\n".join(t for t in texts if t.strip())
     return text if len(text) <= RESPONSE_MAX_CHARS else "… " + text[-(RESPONSE_MAX_CHARS - 2) :]
@@ -142,6 +183,7 @@ def wait_for_reply(
     seen = {cursor}
     events: list[dict] = []
     texts: list[str] = []
+    tools: list[str] = []
     waiting_since: float | None = None
     while clock() < deadline:
         sleep(poll_s)
@@ -157,9 +199,10 @@ def wait_for_reply(
                 text = _assistant_text(event)
                 if text:
                     texts.append(text)
+                tools.extend(_tools_used(event))
                 if event.get("type") == "result":
                     status = "error" if event.get("is_error") else "idle"
-                    return {"status": status, "response": _joined(texts)}
+                    return {"status": status, "response": _joined(texts), **_outcome(events, tools)}
         waiting = unanswered_requests(events)
         if not waiting:
             waiting_since = None
@@ -171,8 +214,14 @@ def wait_for_reply(
                 "status": f"waiting_{pending['kind']}",
                 "pending": pending,
                 "response_so_far": _joined(texts),
+                **_outcome(events, tools),
             }
-    return {"status": "running", "timed_out": True, "response_so_far": _joined(texts)}
+    return {
+        "status": "running",
+        "timed_out": True,
+        "response_so_far": _joined(texts),
+        **_outcome(events, tools),
+    }
 
 
 def start_command(config: dict, prompt: str, title: str, permission_mode: str) -> list[str]:

@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(*aoa_prod_deploy*)",
+      "Bash(*jobs/*/play*)",
+      "Bash(*trigger/pipeline*)",
+      "Bash(glab mr merge *)",
+      "Bash(*merge_requests/*/merge*)"
+    ],
+    "ask": [
+      "Bash(*aoa_staging_deploy*)",
+      "Bash(glab ci trigger *)",
+      "Bash(glab ci run *)",
+      "Bash(glab ci retry *)",
+      "Bash(glab api *)",
+      "Bash(curl *gitlab*)"
+    ]
+  }
+}

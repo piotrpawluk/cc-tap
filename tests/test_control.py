@@ -43,7 +43,7 @@ def wait(stream, timeout_s=100, grace_s=4):
 
 def test_returns_the_reply_when_the_turn_ends():
     stream = Stream([[assistant("1", "working")], [assistant("2", "done"), {"uuid": "3", "type": "result"}]])
-    assert wait(stream) == {"status": "idle", "response": "working\n\ndone"}
+    assert wait(stream) == {"status": "idle", "response": "working\n\ndone", "tools_used": []}
     assert stream.cursors == ["c0", "1"]
 
 
@@ -51,7 +51,7 @@ def test_error_result_and_subagent_text():
     stream = Stream(
         [[assistant("1", "sub", parent="toolu_1"), {"uuid": "2", "type": "result", "is_error": True}]]
     )
-    assert wait(stream) == {"status": "error", "response": ""}
+    assert wait(stream) == {"status": "error", "response": "", "tools_used": []}
 
 
 def test_unanswered_tool_request_becomes_waiting_permission():
@@ -67,7 +67,7 @@ def test_automatically_answered_request_is_not_reported():
     stream = Stream(
         [[tool_request("2", "r1")], [answered], [assistant("4", "ok"), {"uuid": "5", "type": "result"}]]
     )
-    assert wait(stream) == {"status": "idle", "response": "ok"}
+    assert wait(stream) == {"status": "idle", "response": "ok", "tools_used": []}
 
 
 def test_initialize_request_is_not_a_permission_request():
@@ -84,7 +84,7 @@ def test_question_is_reported_as_waiting_question():
 
 def test_times_out_while_still_running():
     out = wait(Stream([[assistant("1", "thinking")]]), timeout_s=6)
-    assert out == {"status": "running", "timed_out": True, "response_so_far": "thinking"}
+    assert out == {"status": "running", "timed_out": True, "response_so_far": "thinking", "tools_used": []}
 
 
 def test_long_reply_keeps_its_end():
@@ -202,3 +202,38 @@ def test_real_permission_request_shows_the_command_first():
     }
     text = control.describe_pending(event)["text"]
     assert text.startswith("Bash: touch /tmp/cc-tap-ask && ls -l /tmp/cc-tap-ask — Create the empty marker")
+
+
+def test_denied_request_and_tools_are_reported_with_the_reply():
+    call_bash = {
+        "uuid": "1",
+        "type": "assistant",
+        "message": {"content": [{"type": "tool_use", "name": "Bash"}, {"type": "text", "text": "trying"}]},
+    }
+    denied = {
+        "uuid": "3",
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": "r1",
+            "response": {"behavior": "deny", "message": "Denied by user", "tool_name": "Bash"},
+        },
+    }
+    end = {"uuid": "5", "type": "result", "subtype": "success", "is_error": False}
+    stream = Stream([[call_bash, tool_request("2", "r1")], [denied], [assistant("4", "not done"), end]])
+    assert wait(stream) == {
+        "status": "idle",
+        "response": "trying\n\nnot done",
+        "tools_used": ["Bash"],
+        "permission_denied": [{"text": "Bash: helm upgrade x", "message": "Denied by user"}],
+    }
+
+
+def test_example_session_settings_are_valid_and_block_production():
+    import pathlib
+
+    path = pathlib.Path(__file__).parent.parent / "examples" / "session-settings.aoa.json"
+    permissions = json.loads(path.read_text())["permissions"]
+    assert "Bash(*aoa_prod_deploy*)" in permissions["deny"]
+    assert "Bash(*jobs/*/play*)" in permissions["deny"]
+    assert not set(permissions["deny"]) & set(permissions["ask"])

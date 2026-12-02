@@ -113,6 +113,27 @@ def _render(event: dict) -> str | None:
     return None
 
 
+BULKY_CHARS = 1500
+
+
+def _compact_event(event: dict) -> dict:
+    """An event without payloads that are large and say nothing about the conversation."""
+    out = dict(event)
+    if out.get("type") == "control_response":
+        response = dict(out.get("response") or {})
+        answer = response.get("response")
+        # A permission answer (behavior allow/deny) is small and matters; client query answers do not.
+        if not (isinstance(answer, dict) and "behavior" in answer):
+            size = len(json.dumps(answer, default=str))
+            if size > BULKY_CHARS:
+                response["response"] = f"<omitted {size} chars>"
+                out["response"] = response
+    for key, value in list(out.items()):
+        if isinstance(value, list) and len(json.dumps(value, default=str)) > BULKY_CHARS:
+            out[key] = f"<omitted list of {len(value)} items>"
+    return out
+
+
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 BEFORE_TIME_MAX_PAGES = 40
 BEFORE_ID_MAX_PAGES = 5
@@ -555,7 +576,13 @@ def read_session(
 
 @mcp.tool()
 def get_session_events(
-    sid: str = "", session_id: str = "", event_types: str = "", last_n: int = 50, subtypes: str = ""
+    sid: str = "",
+    session_id: str = "",
+    event_types: str = "",
+    last_n: int = 50,
+    subtypes: str = "",
+    max_chars: int = 20000,
+    full: bool = False,
 ) -> str:
     """Get raw events from a session, optionally filtered by type.
 
@@ -566,6 +593,10 @@ def get_session_events(
         last_n: Number of recent events to return (default 50). Only the recent end of the
             session is searched (a few thousand events), not its whole history.
         subtypes: Comma-separated subtypes to filter (e.g. 'init'). Empty for all.
+        max_chars: Upper bound on the size of the returned events (default 20000). The newest
+            events are kept; 'omitted_for_size' says how many older ones were left out.
+        full: Keep bulky payloads (answers to client queries such as get_context_usage, and long
+            lists in init events) instead of replacing them with a size note.
     """
     session_id = _resolve_sid(sid, session_id)
     type_set = {t.strip() for t in event_types.split(",")} if event_types else None
@@ -577,10 +608,22 @@ def get_session_events(
         )
 
     events, info = _tail(session_id, want=want, n=last_n)
-    matching = [e for e in events if want(e)]
-    return _dumps(
-        {"history": info, "searched_events": len(events), "events": matching[-last_n:]}, indent=2, default=str
-    )
+    matching = [e for e in events if want(e)][-last_n:]
+    if not full:
+        matching = [_compact_event(e) for e in matching]
+    kept: list[dict] = []
+    used = 0
+    for event in reversed(matching):
+        size = len(json.dumps(event, default=str))
+        if kept and used + size > max_chars:
+            break
+        kept.append(event)
+        used += size
+    kept.reverse()
+    out = {"history": info, "searched_events": len(events), "events": kept}
+    if len(kept) < len(matching):
+        out["omitted_for_size"] = len(matching) - len(kept)
+    return _dumps(out)
 
 
 @mcp.tool()
