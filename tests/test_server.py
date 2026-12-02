@@ -229,7 +229,7 @@ def test_read_session_respects_max_chars_and_says_what_was_left_out(fake):
     fake.tail_events = [message(i, text="x" * 500) for i in range(1, 11)]
     out = text(call("read_session", {"sid": SID, "last_n": 10, "max_chars": 1200}))
     body = out.split("\n\n", 1)[1]
-    assert len(body) <= 1200 + 300
+    assert len(body) <= 1200
     assert "TRUNCATED to max_chars=1200" in out
     assert "2026-11-10T10:00" in out
     assert "2026-11-01T10:00" not in out
@@ -278,3 +278,25 @@ def test_read_session_before_an_event_id_reads_directly(history):
     assert "message 8" in out
     assert "message 9" in out
     assert "message 10" not in out
+
+
+@pytest.mark.parametrize("max_chars", [50, 199, 200, 700, 1001, 1200, 4999, 8000])
+@pytest.mark.parametrize("sizes", [[500] * 10, [4000, 30, 4000], [9000], [10, 10, 10], [250, 7790]])
+def test_fit_never_exceeds_max_chars(max_chars, sizes):
+    lines = ["m" * size for size in sizes]
+    kept, dropped = server._fit(lines, max_chars)
+    assert len(server.SEPARATOR.join(kept)) <= max(max_chars, len("… [message cut, 9000 chars in total]"))
+    assert kept
+    assert dropped == len(lines) - len(kept)
+    assert kept[-1][:10] == lines[-1][:10]
+
+
+@pytest.mark.parametrize("stamp", ["2026-11-11T09:58:03.120001Z", "2026-11-16T16:57:31.888988Z"])
+@pytest.mark.parametrize("body", ["check now", "done", "logged in", "login works, creds are fine"])
+def test_labels_keep_their_timestamp_whatever_the_text_says(fake, stamp, body):
+    fake.tail_events = [
+        {"uuid": "1", "type": "user", "created_at": stamp, "message": {"content": "password login creds"}},
+        {"uuid": "2", "type": "user", "created_at": stamp, "message": {"content": body}},
+    ]
+    out = text(call("read_session", {"sid": SID}))
+    assert f"[USER {stamp}] {body}" in out

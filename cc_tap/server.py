@@ -135,19 +135,28 @@ def _conversation(session_id: str, n: int, before: str) -> tuple[list[dict], dic
     return [e for e in events if shown(e)][-n:], info
 
 
+SEPARATOR = "\n\n"
+MIN_CUT_CHARS = 200
+
+
 def _fit(lines: list[str], max_chars: int) -> tuple[list[str], int]:
-    """Keep the newest lines that fit in max_chars; cut the oldest kept one if needed."""
+    """Keep the newest lines whose joined length stays within max_chars.
+
+    The oldest kept line is cut short when at least MIN_CUT_CHARS of it fit; the newest
+    line is always returned, cut if necessary, so a result is never empty.
+    """
     kept: list[str] = []
     used = 0
     for line in reversed(lines):
-        room = max_chars - used
-        if len(line) > room:
-            if room > 200 or not kept:
-                cut = max(room, 200)
-                kept.append(f"{line[:cut]}… [message cut, {len(line) - cut} more chars]")
-            break
-        kept.append(line)
-        used += len(line) + 2
+        room = max_chars - used - (len(SEPARATOR) if kept else 0)
+        if len(line) <= room:
+            kept.append(line)
+            used += len(line) + (len(SEPARATOR) if len(kept) > 1 else 0)
+            continue
+        if room >= MIN_CUT_CHARS or not kept:
+            suffix = f"… [message cut, {len(line)} chars in total]"
+            kept.append(line[: max(room - len(suffix), 0)] + suffix)
+        break
     kept.reverse()
     return kept, len(lines) - len(kept)
 
@@ -278,8 +287,9 @@ def read_session(
         before: Read events older than this point instead of the newest ones. Either an event ID
             (as given in 'older events' of a previous result) or an ISO date/time such as
             '2026-11-05' or '2026-11-04T20:00'.
-        max_chars: Upper bound on the size of the conversation text (default 8000). The newest
-            events are kept; the result says how many older ones were left out.
+        max_chars: Hard upper bound on the size of the conversation text, not counting the few
+            header lines (default 8000). The newest events are kept; the result says how many
+            older ones were left out.
     """
     session_id = _resolve_sid(sid, session_id)
     before = before.strip()
@@ -301,7 +311,7 @@ def read_session(
         notes.append(f"TRUNCATED to max_chars={max_chars}: {dropped} of the requested events left out.")
     if kept_events:
         notes.append(f"Older events: call again with before={kept_events[0].get('uuid')}")
-    return "\n\n".join(["\n".join(notes), *lines])
+    return SEPARATOR.join(["\n".join(notes), *lines])
 
 
 @mcp.tool()
