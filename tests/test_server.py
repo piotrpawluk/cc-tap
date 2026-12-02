@@ -300,3 +300,17 @@ def test_labels_keep_their_timestamp_whatever_the_text_says(fake, stamp, body):
     ]
     out = text(call("read_session", {"sid": SID}))
     assert f"[USER {stamp}] {body}" in out
+
+
+def test_get_session_info_adds_local_block_for_local_sessions_only(fake, monkeypatch):
+    monkeypatch.setattr(
+        server, "local_info", lambda c, sid, links, cursors: {"cwd": "/w/infra", "branch": "main"}
+    )
+    monkeypatch.setattr(fake, "get_session", lambda sid: {"id": sid, "environment_kind": "bridge"})
+    assert json.loads(text(call("get_session_info", {"sid": SID})))["local"] == {
+        "cwd": "/w/infra",
+        "branch": "main",
+    }
+
+    monkeypatch.setattr(fake, "get_session", lambda sid: {"id": sid, "environment_kind": "anthropic_cloud"})
+    assert "local" not in json.loads(text(call("get_session_info", {"sid": SID})))

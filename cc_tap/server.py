@@ -12,6 +12,7 @@ from mcp.server.fastmcp import FastMCP
 
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
+from cc_tap.local import LinkStore, local_info
 from cc_tap.redact import redact, redact_text
 from cc_tap.tail import CursorStore, extend_back, read_tail
 
@@ -264,12 +265,17 @@ def list_sessions(
 def get_session_info(sid: str = "", session_id: str = "") -> str:
     """Get details about a specific Claude Code session.
 
+    For a local (Remote Control) session the result gains a 'local' block with the working
+    directory, git branch and worktree, read from the session's transcript on this machine.
+
     Args:
         sid: The session ID (with or without 'session_' prefix).
         session_id: Deprecated alias of sid.
     """
     session_id = _resolve_sid(sid, session_id)
-    s = _with_retry(lambda c: c.get_session(session_id))
+    s = _slim(_with_retry(lambda c: c.get_session(session_id)))
+    if s.get("environment_kind") == "bridge":
+        s["local"] = _with_retry(lambda c: local_info(c, session_id, LinkStore(), CursorStore()))
     return _dumps(s, indent=2)
 
 

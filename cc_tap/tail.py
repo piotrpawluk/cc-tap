@@ -19,6 +19,12 @@ KEEP_EVENTS = 1000
 SAVE_EVERY_PAGES = 10
 
 
+def state_path(name: str) -> Path:
+    """Path of a cc-tap state file (directory overridable with CC_TAP_STATE_DIR)."""
+    state_dir = os.environ.get("CC_TAP_STATE_DIR") or os.path.expanduser("~/.cc-tap")
+    return Path(state_dir) / name
+
+
 def _key(session_id: str) -> str:
     return session_id.replace("session_", "").replace("cse_", "")
 
@@ -27,10 +33,7 @@ class CursorStore:
     """Remembers, per session, an event ID near the end of its history."""
 
     def __init__(self, path: Path | None = None):
-        if path is None:
-            state_dir = os.environ.get("CC_TAP_STATE_DIR") or os.path.expanduser("~/.cc-tap")
-            path = Path(state_dir) / "cursors.json"
-        self.path = path
+        self.path = path or state_path("cursors.json")
 
     def _load(self) -> dict:
         try:

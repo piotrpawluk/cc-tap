@@ -1,0 +1,135 @@
+"""Tests for linking API sessions to local transcripts."""
+
+import json
+import os
+
+import pytest
+
+from cc_tap import local
+from cc_tap.local import LinkStore, find_transcript, local_info, read_local_info
+from cc_tap.tail import CursorStore
+
+SID = "session_01KfYqc1hzxuRoQ3rp4b4aGm"
+LOCAL_ID = "8180b87d-6e7b-4579-b302-6b5ad7e766eb"
+ENCODED = "-Users-me-workspace-infra"
+
+
+def line(uuid, cwd="/Users/me/workspace/infra", branch="main"):
+    return json.dumps(
+        {"type": "assistant", "uuid": uuid, "cwd": cwd, "gitBranch": branch, "sessionId": LOCAL_ID}
+    )
+
+
+def write(root, encoded, name, lines, mtime=None):
+    path = root / encoded / f"{name}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")
+    if mtime:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+@pytest.fixture
+def root(tmp_path):
+    projects = tmp_path / "projects"
+    write(
+        projects, "-Users-me-workspace-fb", "aaaaaaaa-0000-0000-0000-000000000000", [line("other-1", "/x/fb")]
+    )
+    return projects
+
+
+def test_finds_transcript_by_event_id(root):
+    target = write(root, ENCODED, LOCAL_ID, [line("ev-1"), line("ev-2")])
+    assert find_transcript(["nope", "ev-2"], root=root) == (target, "event_id")
+
+
+def test_finds_transcript_by_task_path_without_searching(root):
+    target = write(root, ENCODED, LOCAL_ID, [line("unrelated")])
+    text = f'"output_file": "/private/tmp/claude-501/{ENCODED}/{LOCAL_ID}/tasks/b1.output"'
+    assert find_transcript([], text, root=root) == (target, "task_path")
+
+
+def test_event_id_in_the_middle_of_a_large_file_needs_the_full_scan(root, monkeypatch):
+    monkeypatch.setattr(local, "EDGE_BYTES", 64)
+    filler = [line(f"filler-{i}") for i in range(20)]
+    target = write(root, ENCODED, LOCAL_ID, [*filler, line("ev-mid"), *filler])
+    assert find_transcript(["ev-mid"], root=root) == (target, "event_id_full_scan")
+
+
+def test_full_scan_respects_its_time_budget(root, monkeypatch):
+    monkeypatch.setattr(local, "EDGE_BYTES", 64)
+    filler = [line(f"filler-{i}") for i in range(20)]
+    write(root, ENCODED, LOCAL_ID, [*filler, line("ev-mid"), *filler])
+    ticks = iter(range(100))
+    assert find_transcript(["ev-mid"], root=root, budget_s=0, clock=lambda: next(ticks)) == (
+        None,
+        "search_timed_out",
+    )
+
+
+def test_unknown_event_is_not_found(root):
+    assert find_transcript(["missing"], root=root) == (None, "not_found")
+
+
+def test_reads_latest_cwd_and_branch(root):
+    path = write(
+        root, ENCODED, LOCAL_ID, [line("a", branch="main"), line("b", branch="feature/PC-866"), "{broken"]
+    )
+    info = read_local_info(path)
+    assert info["cwd"] == "/Users/me/workspace/infra"
+    assert info["branch"] == "feature/PC-866"
+    assert info["local_session_id"] == LOCAL_ID
+    assert info["worktree"] is None
+
+
+def test_detects_a_git_worktree(root, tmp_path):
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text("gitdir: /repo/.git/worktrees/wt\n")
+    path = write(root, ENCODED, LOCAL_ID, [line("a", cwd=str(worktree))])
+    assert read_local_info(path)["worktree"] == str(worktree)
+
+
+class OnePage:
+    def __init__(self, uuids):
+        self.uuids = uuids
+        self.calls = 0
+
+    def get_events_page(self, session_id, params=None):
+        self.calls += 1
+        return {"data": [{"uuid": u, "type": "user"} for u in self.uuids]}
+
+
+def test_local_info_links_once_and_then_uses_the_saved_link(root, tmp_path):
+    target = write(root, ENCODED, LOCAL_ID, [line("ev-1", branch="docs/plan")])
+    links, cursors = LinkStore(tmp_path / "links.json"), CursorStore(tmp_path / "cursors.json")
+    api = OnePage(["ev-1"])
+
+    first = local_info(api, SID, links, cursors, root)
+    assert first["linked_by"] == "event_id"
+    assert first["branch"] == "docs/plan"
+    assert first["transcript"] == str(target)
+
+    second = local_info(api, SID, links, cursors, root)
+    assert second["linked_by"] == "saved"
+    assert second["cwd"] == "/Users/me/workspace/infra"
+    assert api.calls == 1
+
+
+def test_local_info_uses_the_saved_cursor_when_early_events_are_gone(root, tmp_path):
+    write(root, ENCODED, LOCAL_ID, [line("recent")])
+    links, cursors = LinkStore(tmp_path / "links.json"), CursorStore(tmp_path / "cursors.json")
+    cursors.set(SID, "recent")
+    assert local_info(OnePage(["rotated-away"]), SID, links, cursors, root)["linked_by"] == "event_id"
+
+
+def test_local_info_reports_when_nothing_matches(root, tmp_path):
+    links, cursors = LinkStore(tmp_path / "links.json"), CursorStore(tmp_path / "cursors.json")
+    info = local_info(OnePage(["missing"]), SID, links, cursors, root)
+    assert info == {
+        "cwd": None,
+        "branch": None,
+        "worktree": None,
+        "transcript": None,
+        "linked_by": "not_found",
+    }
