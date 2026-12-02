@@ -85,7 +85,7 @@ def test_session_id_accepted_under_both_names(fake, tool, param):
 
 def test_missing_session_id_names_sid_in_error(fake):
     with pytest.raises(Exception, match="sid"):
-        call("read_session", {"last_n": 5})
+        call("read_session", {"format": "text", "last_n": 5})
 
 
 def test_no_tool_requires_session_id():
@@ -143,7 +143,7 @@ def test_probe_events_runs_several_variants(fake):
 
 def test_read_session_warns_when_history_is_incomplete(fake):
     fake.tail_info = {"complete": False, "stopped": "budget", "forward_events": 3, "newest_event_at": "t3"}
-    out = text(call("read_session", {"sid": SID}))
+    out = text(call("read_session", {"format": "text", "sid": SID}))
     assert "INCOMPLETE" in out
     assert "[ASSISTANT 2026-10-23T13:49:08Z] hi" in out
 
@@ -165,7 +165,7 @@ def test_read_session_masks_secrets_and_skips_empty_events(fake):
         },
         {"uuid": "4", "type": "result", "created_at": "t4", "is_error": True},
     ]
-    out = text(call("read_session", {"sid": SID, "last_n": 2}))
+    out = text(call("read_session", {"format": "text", "sid": SID, "last_n": 2}))
     assert "Hunter2!" not in out
     assert "[USER t1] creds: password: ***REDACTED*** ok" in out
     assert "[RESULT ERROR t4]" in out
@@ -192,7 +192,7 @@ def message(i, role="assistant", text=None):
 
 def test_read_session_never_masks_its_own_labels(fake):
     fake.tail_events = [message(4, "user", "the login page is broken"), message(5, "user", "check now")]
-    out = text(call("read_session", {"sid": SID}))
+    out = text(call("read_session", {"format": "text", "sid": SID}))
     assert "[USER 2026-11-04T10:00:00.000000Z] the login page is broken" in out
     assert "[USER 2026-11-05T10:00:00.000000Z] check now" in out
     assert "REDACTED" not in out
@@ -200,7 +200,7 @@ def test_read_session_never_masks_its_own_labels(fake):
 
 def test_read_session_respects_max_chars_and_says_what_was_left_out(fake):
     fake.tail_events = [message(i, text="x" * 500) for i in range(1, 11)]
-    out = text(call("read_session", {"sid": SID, "last_n": 10, "max_chars": 1200}))
+    out = text(call("read_session", {"format": "text", "sid": SID, "last_n": 10, "max_chars": 1200}))
     body = out.split("\n\n", 1)[1]
     assert len(body) <= 1200
     assert "TRUNCATED to max_chars=1200" in out
@@ -236,7 +236,7 @@ def history(monkeypatch, tmp_path):
 
 
 def test_read_session_before_a_date_returns_only_older_events(history):
-    out = text(call("read_session", {"sid": SID, "last_n": 2, "before": "2026-11-05"}))
+    out = text(call("read_session", {"format": "text", "sid": SID, "last_n": 2, "before": "2026-11-05"}))
     assert "message 3" in out
     assert "message 4" in out
     assert "message 5" not in out
@@ -246,7 +246,7 @@ def test_read_session_before_a_date_returns_only_older_events(history):
 
 def test_read_session_before_an_event_id_reads_directly(history):
     anchor = "00000000-0000-0000-0000-000000000010"
-    out = text(call("read_session", {"sid": SID, "last_n": 2, "before": anchor}))
+    out = text(call("read_session", {"format": "text", "sid": SID, "last_n": 2, "before": anchor}))
     assert history.calls[0] == {"before_id": anchor}
     assert "message 8" in out
     assert "message 9" in out
@@ -271,7 +271,7 @@ def test_labels_keep_their_timestamp_whatever_the_text_says(fake, stamp, body):
         {"uuid": "1", "type": "user", "created_at": stamp, "message": {"content": "password login creds"}},
         {"uuid": "2", "type": "user", "created_at": stamp, "message": {"content": body}},
     ]
-    out = text(call("read_session", {"sid": SID}))
+    out = text(call("read_session", {"format": "text", "sid": SID}))
     assert f"[USER {stamp}] {body}" in out
 
 
@@ -576,7 +576,7 @@ def test_start_session_offers_auto_mode_only_when_enabled(actions, starting, tmp
 
 def test_interrupt_marker_is_not_shown_as_a_user_message(fake):
     fake.tail_events = [message(4, "user", "[Request interrupted by user]")]
-    out = text(call("read_session", {"sid": SID}))
+    out = text(call("read_session", {"format": "text", "sid": SID}))
     assert "[INTERRUPTED 2026-11-04T10:00:00.000000Z]" in out
     assert "[USER" not in out
 
@@ -701,3 +701,91 @@ def test_turn_outcome_is_audited_when_something_was_stopped(actions, monkeypatch
     last = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])
     assert last["summary"] == "turn: blocked_by_policy=0 denied_by_user=1"
     assert last["result"] == "idle"
+
+
+def read(args):
+    return json.loads(text(call("read_session", args)))
+
+
+def tool_call(i, command):
+    block = {"type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {"command": command}}
+    return {**message(i), "message": {"content": [block]}}
+
+
+def tool_output(i, output):
+    block = {"type": "tool_result", "tool_use_id": f"t{i}", "content": output}
+    return {**message(i, "user"), "message": {"content": [block]}}
+
+
+def test_read_session_returns_json_events(fake):
+    fake.tail_events = [message(1, "user", "do it"), tool_call(2, "pytest -q"), message(3, text="done")]
+    out = read({"sid": SID})
+    assert out["events"] == [
+        {
+            "event_id": message(1)["uuid"],
+            "role": "user",
+            "text": "do it",
+            "ts": "2026-11-01T10:00:00.000000Z",
+        },
+        {
+            "event_id": message(3)["uuid"],
+            "role": "assistant",
+            "text": "done",
+            "ts": "2026-11-03T10:00:00.000000Z",
+        },
+    ]
+    assert out["truncated"] is False
+    assert out["older_before"] == message(1)["uuid"]
+    assert out["next_since_event_id"] == message(3)["uuid"]
+
+
+def test_read_session_roles_and_tool_lines(fake):
+    fake.tail_events = [
+        message(1, "user", "do it"),
+        tool_call(2, "pytest -q"),
+        tool_output(3, "5 passed\nin 0.1s"),
+        message(4, "user", "[Request interrupted by user]"),
+    ]
+    tools = read({"sid": SID, "roles": ["tool"]})["events"]
+    assert [e["text"] for e in tools] == ["Bash: pytest -q"]
+    with_output = read({"sid": SID, "roles": ["tool"], "include_tool_output": True})["events"]
+    assert [e["text"] for e in with_output] == ["Bash: pytest -q", "result: 5 passed"]
+    assert [e["role"] for e in read({"sid": SID})["events"]] == ["user", "interrupted"]
+    assert read({"sid": SID, "roles": ["bogus"]})["error"]["code"] == "invalid_argument"
+
+
+def test_read_session_masks_secrets_in_json(fake):
+    fake.tail_events = [message(1, "user", "password: Hunter2! ok")]
+    event = read({"sid": SID})["events"][0]
+    assert event["text"] == "password: ***REDACTED*** ok"
+    assert event["ts"] == "2026-11-01T10:00:00.000000Z"
+
+
+def test_read_session_json_respects_max_chars_keeping_the_newest(fake):
+    fake.tail_events = [message(i, text="x" * 500) for i in range(1, 11)]
+    out = read({"sid": SID, "last_n": 10, "max_chars": 1300})
+    assert [e["ts"][:10] for e in out["events"]] == ["2026-11-09", "2026-11-10"]
+    assert out["truncated"] is True
+    assert sum(len(e["text"]) for e in out["events"]) <= 1300
+    one = read({"sid": SID, "last_n": 10, "max_chars": 300})["events"]
+    assert len(one) == 1
+    assert one[0]["cut"] is True
+    assert len(one[0]["text"]) <= 300
+
+
+def test_read_session_since_event_id_pages_forward(history):
+    first = read({"sid": SID, "since_event_id": message(15)["uuid"], "last_n": 2})
+    assert [e["text"] for e in first["events"]] == ["message 16", "message 17"]
+    assert first["truncated"] is True
+    second = read({"sid": SID, "since_event_id": first["next_since_event_id"], "last_n": 10})
+    assert [e["text"] for e in second["events"]] == ["message 18", "message 19", "message 20"]
+    assert second["truncated"] is False
+    assert second["next_since_event_id"] == message(20)["uuid"]
+    nothing = read({"sid": SID, "since_event_id": second["next_since_event_id"]})
+    assert nothing == {"events": [], "truncated": False, "next_since_event_id": message(20)["uuid"]}
+
+
+def test_read_session_since_event_id_validation(fake):
+    assert read({"sid": SID, "since_event_id": "nope"})["error"]["code"] == "invalid_argument"
+    both = {"sid": SID, "since_event_id": message(1)["uuid"], "before": "2026-11-05"}
+    assert read(both)["error"]["code"] == "invalid_argument"

@@ -139,13 +139,111 @@ BEFORE_TIME_MAX_PAGES = 40
 BEFORE_ID_MAX_PAGES = 5
 
 
-def _conversation(session_id: str, n: int, before: str) -> tuple[list[dict], dict]:
+ROLES = ("user", "assistant", "tool", "interrupted", "error")
+DEFAULT_ROLES = ("user", "assistant", "interrupted", "error")
+SINCE_MAX_PAGES = 5
+ENTRY_OVERHEAD = 90
+
+
+def _entry(event: dict, include_tool_output: bool = False) -> dict | None:
+    """An event as {event_id, role, text, ts}, or None if it carries nothing of the conversation.
+
+    One event gives one entry. Tool calls are a single line naming the tool and what it ran;
+    tool results are left out unless asked for, and then cut to their first line.
+    """
+    kind = event.get("type")
+    content = (event.get("message") or {}).get("content", "")
+    blocks = content if isinstance(content, list) else []
+    role, text = None, ""
+    if kind == "user":
+        text = extract_text(content).strip()
+        if text.startswith("[Request interrupted"):
+            role, text = "interrupted", "the turn was interrupted (by the user or by interrupt_session)"
+        elif text:
+            role = "user"
+        elif include_tool_output:
+            lines = []
+            for block in blocks:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    inner = block.get("content", "")
+                    raw = inner if isinstance(inner, str) else extract_text(inner)
+                    first = raw.strip().splitlines()[0] if raw.strip() else ""
+                    lines.append(f"result: {first[:200]}")
+            role, text = ("tool", "\n".join(lines)) if lines else (None, "")
+    elif kind == "assistant" and not event.get("parent_tool_use_id"):
+        text = extract_text(content).strip()
+        if text:
+            role = "assistant"
+        else:
+            calls = [
+                model.describe_action(str(b.get("name") or "?"), b.get("input"))["text"]
+                for b in blocks
+                if isinstance(b, dict) and b.get("type") == "tool_use"
+            ]
+            role, text = ("tool", "\n".join(calls)) if calls else (None, "")
+    elif kind == "result" and event.get("is_error"):
+        role, text = (
+            "error",
+            str(event.get("result") or event.get("subtype") or "the turn ended with an error"),
+        )
+    if role is None:
+        return None
+    return {
+        "event_id": event.get("uuid"),
+        "role": role,
+        "text": redact_text(text),
+        "ts": event.get("created_at"),
+    }
+
+
+def _fit_entries(entries: list[dict], max_chars: int, keep: str) -> tuple[list[dict], int]:
+    """Entries whose texts fit in max_chars, keeping the newest ('newest') or the oldest ('oldest').
+
+    At least one entry is returned; if it alone is too long its text is cut and marked.
+    """
+    ordered = list(reversed(entries)) if keep == "newest" else list(entries)
+    kept: list[dict] = []
+    used = 0
+    for entry in ordered:
+        size = len(entry["text"]) + ENTRY_OVERHEAD
+        if kept and used + size > max_chars:
+            break
+        if not kept and size > max_chars:
+            room = max(max_chars - ENTRY_OVERHEAD, 0)
+            entry = {**entry, "text": entry["text"][:room], "cut": True}
+        kept.append(entry)
+        used += size
+    if keep == "newest":
+        kept.reverse()
+    return kept, len(entries) - len(kept)
+
+
+def _since(session_id: str, since_event_id: str, wanted, n: int) -> tuple[list[dict], bool]:
+    """Events after an event, oldest first, and whether more may follow those returned."""
+    events: list[dict] = []
+    cursor = since_event_id
+    more = True
+    pages = 0
+    while more and pages < SINCE_MAX_PAGES and sum(1 for e in events if wanted(e)) <= n:
+        page = _with_retry(lambda c, cur=cursor: c.get_events_page(session_id, {"after_id": cur}))
+        data = page.get("data", [])
+        pages += 1
+        if not data or data[-1].get("uuid") == cursor:
+            more = False
+            break
+        events.extend(data)
+        cursor = data[-1].get("uuid")
+        more = bool(page.get("has_more"))
+    return events, more
+
+
+def _conversation(session_id: str, n: int, before: str, shown=None) -> tuple[list[dict], dict]:
     """The n most recent events with something to show, optionally only those before a point.
 
     `before` is an event ID (cheap: read directly) or an ISO date/time (the history is
     walked backwards from its end until that time is reached).
     """
-    shown = lambda e: _render(e) is not None  # noqa: E731
+    shown = shown or (lambda e: _render(e) is not None)
     if _UUID_RE.match(before):
         enough = lambda events: sum(1 for e in events if shown(e)) >= n  # noqa: E731
         events, pages = _with_retry(
@@ -535,24 +633,88 @@ def list_sessions_raw(status_filter: str = "", limit: int = 10, query: str = "",
 
 @mcp.tool()
 def read_session(
-    sid: str = "", session_id: str = "", last_n: int = 20, before: str = "", max_chars: int = 8000
+    sid: str = "",
+    session_id: str = "",
+    last_n: int = 20,
+    since_event_id: str = "",
+    before: str = "",
+    roles: list[str] | None = None,
+    max_chars: int = 8000,
+    include_tool_output: bool = False,
+    format: str = "json",
 ) -> str:
-    """Read recent conversation from a Claude Code session.
+    """Read the conversation of a Claude Code session.
+
+    Returns JSON: events[] with event_id, role, text and ts, oldest first. Secrets are masked.
 
     Args:
         sid: The session ID (with or without 'session_' prefix).
         session_id: Deprecated alias of sid.
-        last_n: Number of recent events to return (default 20). Only events with something to
-            show count: messages with text, and results that carry a cost, token usage or an error.
-        before: Read events older than this point instead of the newest ones. Either an event ID
-            (as given in 'older events' of a previous result) or an ISO date/time such as
-            '2026-11-05' or '2026-11-04T20:00'.
-        max_chars: Hard upper bound on the size of the conversation text, not counting the few
-            header lines (default 8000). The newest events are kept; the result says how many
-            older ones were left out.
+        last_n: Number of events to return (default 20). Only events of the requested roles count.
+        since_event_id: Return what happened after this event (an event_id from an earlier result),
+            oldest first. If more follows than fits, 'truncated' is true and 'next_since_event_id'
+            continues from the last event returned.
+        before: Without since_event_id: read events older than this point instead of the newest
+            ones. Either an event_id or an ISO date/time such as '2026-11-05'.
+        roles: Which roles to return: user, assistant, tool, interrupted, error. Default: all but
+            tool. A tool event is one line naming the tool and what it ran.
+        max_chars: Hard upper bound on the total size of the event texts (default 8000).
+        include_tool_output: With the tool role, also return tool results, cut to their first line.
+        format: 'json' (default) or 'text' for a plain transcript without tool events.
     """
     session_id = _resolve_sid(sid, session_id)
     before = before.strip()
+    since_event_id = since_event_id.strip()
+    if format == "text":
+        return _read_session_text(session_id, last_n, before, max_chars)
+    try:
+        if format != "json":
+            raise ValueError("format must be 'json' or 'text'")
+        role_set = set(roles or DEFAULT_ROLES)
+        if role_set - set(ROLES):
+            raise ValueError(f"unknown role: {sorted(role_set - set(ROLES))}; allowed: {list(ROLES)}")
+        if since_event_id and not _UUID_RE.match(since_event_id):
+            raise ValueError("since_event_id must be an event_id from an earlier result")
+        if since_event_id and before:
+            raise ValueError("use either since_event_id or before, not both")
+    except ValueError as e:
+        return _error("invalid_argument", str(e))
+
+    def entry(event: dict) -> dict | None:
+        made = _entry(event, include_tool_output)
+        return made if made and made["role"] in role_set else None
+
+    wanted = lambda e: entry(e) is not None  # noqa: E731
+    out: dict = {}
+    if since_event_id:
+        events, more = _since(session_id, since_event_id, wanted, last_n)
+        entries = [made for made in map(entry, events) if made]
+        kept, dropped = _fit_entries(entries[:last_n], max_chars, keep="oldest")
+        truncated = more or dropped > 0 or len(entries) > last_n
+        out = {"events": kept, "truncated": truncated}
+        if kept:
+            out["next_since_event_id"] = kept[-1]["event_id"] if truncated else events[-1].get("uuid")
+        else:
+            out["next_since_event_id"] = events[-1].get("uuid") if events else since_event_id
+    else:
+        events, info = _conversation(session_id, last_n, before, shown=wanted)
+        entries = [made for made in map(entry, events) if made]
+        kept, dropped = _fit_entries(entries, max_chars, keep="newest")
+        out = {"events": kept, "truncated": dropped > 0}
+        if kept:
+            out["older_before"] = kept[0]["event_id"]
+            if not before:
+                out["next_since_event_id"] = events[-1].get("uuid")
+        if not before:
+            out["newest_event_at"] = info["newest_event_at"]
+        if not info["complete"]:
+            out["warning"] = _incomplete_note(info)
+        elif before and not info["reached_before"]:
+            out["warning"] = f"did not reach {before} within the paging limit; nothing that old was read"
+    return json.dumps(out, indent=2, ensure_ascii=False, default=str)
+
+
+def _read_session_text(session_id: str, last_n: int, before: str, max_chars: int) -> str:
     events, info = _conversation(session_id, last_n, before)
 
     lines, dropped = _fit([_render(e) for e in events], max_chars)

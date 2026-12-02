@@ -126,12 +126,16 @@ Domyślnie lista i tablica pokazują sesje lokalne aktywne w ostatnich 14 dniach
 
 | Narzędzie | Parametry | Wynik |
 | --- | --- | --- |
-| `read_session` | `sid`, `last_n` (20), `before`, `max_chars` (8000) | tekst: linie `[USER czas]`, `[ASSISTANT czas]`, `[RESULT czas]`, `[INTERRUPTED czas]` |
+| `read_session` | `sid`, `last_n` (20), `since_event_id`, `before`, `roles[]`, `max_chars` (8000), `include_tool_output` (false), `format` (`json`) | `events[]`: `event_id`, `role`, `text`, `ts`, od najstarszego; `truncated`, `next_since_event_id`, `older_before` |
 
-- `last_n` liczy tylko zdarzenia z treścią; puste zdarzenia `result` są pomijane.
-- `before` przyjmuje identyfikator zdarzenia albo datę lub czas ISO. Każdy wynik podaje identyfikator do dalszego cofania.
-- `max_chars` jest twardym limitem tekstu rozmowy; nagłówek mówi, ile zdarzeń pominięto.
-- Przy niepełnej historii wynik zaczyna się od ostrzeżenia.
+- Jedno zdarzenie sesji daje jeden wpis. Role: `user`, `assistant`, `tool`, `interrupted`, `error`; domyślnie wszystkie poza `tool`.
+- Wpis `tool` to jedna linia z narzędziem i tym, co uruchomiło, np. `Bash: pytest -q`. Wyniki narzędzi pojawiają się tylko z `include_tool_output: true`, skrócone do pierwszej linii.
+- `last_n` liczy tylko zdarzenia żądanych ról; puste zdarzenia `result` są pomijane.
+- `since_event_id` zwraca to, co stało się po wskazanym zdarzeniu. Gdy jest tego więcej, niż się mieści, `truncated` jest prawdą, a `next_since_event_id` wskazuje, skąd czytać dalej. Każdy odczyt najnowszych zdarzeń też zwraca `next_since_event_id`, więc orkiestrator może śledzić sesję przyrostowo.
+- `before` przyjmuje `event_id` albo datę lub czas ISO i czyta wstecz; `older_before` w wyniku podaje, skąd cofać się dalej.
+- `max_chars` jest twardym limitem łącznej długości tekstów. Zawsze wraca co najmniej jeden wpis; gdy sam jest za długi, tekst jest przycięty i oznaczony `cut: true`.
+- Przy niepełnej historii wynik zawiera pole `warning`.
+- `format: "text"` zwraca zwykły zapis rozmowy z liniami `[USER czas]`, `[ASSISTANT czas]`, bez zdarzeń narzędzi.
 
 ### Akcje
 
@@ -286,6 +290,7 @@ Testy wykonuje się przez mostek `remote-devices`, z rozmowy w aplikacji Claude.
 - [x] `board` zwraca wiersz na sesję z etapem i statusem, w odpowiedzi poniżej 2000 znaków.
 - [ ] Sesja wystartowana przez orkiestratora nie może uruchomić joba `prod_aoa_deploy`. Sprawdzone na poleceniach `echo` (hook odmawia przy nazwie joba i przy API, pyta przy numerze); niesprawdzone na prawdziwym pipeline w komponencie z GitLaba.
 - [ ] `glab ci trigger qa_aoa_deploy` w komponencie z GitLaba przechodzi bez pytania.
+- [ ] `read_session` w formacie JSON z `since_event_id` oddaje kolejne zdarzenia bez powtórek i braków. Pokryte testami jednostkowymi; niesprawdzone przez mostek.
 - [ ] `read_session` na sesji zawierającej token `glpat-...` zwraca go zamaskowany. Pokryte testami jednostkowymi; na żywo potwierdzone tylko maskowanie haseł.
 - [ ] Przejście sesji w `waiting_permission` wywołuje powiadomienie systemowe na Macu.
 
@@ -294,7 +299,6 @@ Testy wykonuje się przez mostek `remote-devices`, z rozmowy w aplikacji Claude.
 | Co | Kto | Uwagi |
 | --- | --- | --- |
 | powiadomienia systemowe na Macu | cc-tap | wymagają procesu działającego stale w tle; dziś cc-tap żyje tylko podczas rozmowy |
-| `read_session` w JSON z `since_event_id` i `roles[]` | cc-tap | obecna wersja zwraca tekst z `before` i `max_chars` |
 | osobny token GitLaba dla sesji i chronione środowisko produkcyjne | Peter | jedyna twarda granica dla produkcji |
 | test hooka na prawdziwym pipeline | Peter i orkiestrator | w sesji pracującej na komponencie z GitLaba |
 | zamknięcie sześciu sesji testowych w `~/workspace/simple-rag` | Peter | `claude stop`; cc-tap celowo nie zamyka sesji |
@@ -319,5 +323,5 @@ Testy wykonuje się przez mostek `remote-devices`, z rozmowy w aplikacji Claude.
 | staging | nieokreślony | dozwolony dla sesji, jak QA |
 | pochodzenie wiadomości | oznaczenie przez cc-tap | oznacza platforma; prefiks cc-tap jest etykietą |
 | audyt | wywołania zmieniające stan | także odmowy, decyzje hooka i wynik tury z blokadą |
-| `read_session` | JSON z `since_event_id` | tekst z `before` i `max_chars`; wersja JSON do zrobienia |
+| `read_session` | JSON z `since_event_id` | zrobione; doszły `before`, rola `tool` w jednej linii i format tekstowy |
 | powiadomienia na Macu | w zakresie | niezrobione |
