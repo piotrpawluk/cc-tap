@@ -21,7 +21,6 @@ import requests
 from cc_tap.tail import CursorStore, state_path
 
 EDGE_BYTES = 2 * 1024 * 1024
-INFO_TAIL_BYTES = 512 * 1024
 FULL_SCAN_BUDGET_S = 20.0
 
 # /tmp/claude-501/-Users-me-workspace-infra/<local-session-id>/tasks/…
@@ -137,30 +136,122 @@ def find_transcript(
     return fallback("not_found")
 
 
+EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+REPOS_TAIL_BYTES = 2 * 1024 * 1024
+_CD_RE = re.compile(r"""^\s*cd\s+(["']?)(/[^"'\s;&|]+)\1""")
+
+
+def git_info(path: str) -> dict | None:
+    """The git repository a path belongs to: {path, branch, worktree}, or None.
+
+    Read from the files git keeps on disk; no git command is run. `worktree` is true for a
+    linked worktree, whose .git is a file pointing into the main repository.
+    """
+    start = Path(path)
+    for folder in [start, *start.parents]:
+        marker = folder / ".git"
+        try:
+            if marker.is_dir():
+                head, linked = marker / "HEAD", False
+            elif marker.is_file():
+                target = marker.read_text().strip().removeprefix("gitdir:").strip()
+                head, linked = (folder / target).resolve() / "HEAD", True
+            else:
+                continue
+            ref = head.read_text().strip()
+        except OSError:
+            return None
+        branch = ref.removeprefix("ref: refs/heads/") if ref.startswith("ref: ") else "HEAD"
+        return {"path": str(folder), "branch": branch, "worktree": linked}
+    return None
+
+
+def _paths_used(entry: dict) -> list[tuple[str, bool]]:
+    """Directories a transcript line shows the session working in, as (path, edited there)."""
+    used: list[tuple[str, bool]] = []
+    if entry.get("cwd"):
+        used.append((str(entry["cwd"]), False))
+    content = (entry.get("message") or {}).get("content")
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict) or block.get("type") != "tool_use":
+            continue
+        tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+        if block.get("name") in EDIT_TOOLS and str(tool_input.get("file_path") or "").startswith("/"):
+            used.append((os.path.dirname(tool_input["file_path"]), True))
+        elif block.get("name") == "Bash":
+            match = _CD_RE.match(str(tool_input.get("command") or ""))
+            if match:
+                used.append((match.group(2), False))
+    return used
+
+
+def repos_used(entries: list[dict]) -> list[dict]:
+    """Git repositories the session worked in, most recently used first.
+
+    A session started in an umbrella folder works in the repositories below it, so its own
+    cwd says little. This looks at where it changed directory to and which files it edited.
+    """
+    repos: dict[str, dict] = {}
+    cache: dict[str, dict | None] = {}
+    for order, entry in enumerate(entries):
+        for path, edited in _paths_used(entry):
+            if path not in cache:
+                cache[path] = git_info(path)
+            info = cache[path]
+            if info is None:
+                continue
+            repo = repos.setdefault(info["path"], {**info, "edited": False})
+            repo["edited"] = repo["edited"] or edited
+            repo["_order"] = order
+    ranked = sorted(repos.values(), key=lambda r: r["_order"], reverse=True)
+    return [{k: v for k, v in repo.items() if k != "_order"} for repo in ranked]
+
+
 def read_local_info(transcript: Path) -> dict:
-    """Working directory and branch from the most recent lines of a transcript."""
-    info: dict = {"cwd": None, "branch": None, "worktree": None, "local_session_id": transcript.stem}
+    """Working directory, repositories and branch from the most recent part of a transcript.
+
+    `repos` lists the repositories the session worked in. `repo`, `branch` and `worktree`
+    describe the one it most recently edited, or failing that most recently used; without
+    any, they fall back to the transcript's own cwd and branch.
+    """
+    info: dict = {
+        "cwd": None,
+        "repo": None,
+        "branch": None,
+        "worktree": None,
+        "repos": [],
+        "local_session_id": transcript.stem,
+    }
     try:
         with transcript.open("rb") as f:
             size = f.seek(0, os.SEEK_END)
-            f.seek(max(0, size - INFO_TAIL_BYTES))
+            f.seek(max(0, size - REPOS_TAIL_BYTES))
             lines = f.read().splitlines()
         info["transcript_modified_at"] = time.strftime(
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime(transcript.stat().st_mtime)
         )
     except OSError:
         return info
-    for raw in reversed(lines):
+    entries = []
+    for raw in lines:
         try:
             entry = json.loads(raw)
         except (ValueError, UnicodeDecodeError):
             continue  # first line of the chunk is usually cut in the middle
-        if isinstance(entry, dict) and entry.get("cwd"):
+        if isinstance(entry, dict):
+            entries.append(entry)
+    for entry in reversed(entries):
+        if entry.get("cwd"):
             info["cwd"] = entry["cwd"]
             info["branch"] = entry.get("gitBranch") or None
             break
-    # In a linked git worktree, .git is a file pointing at the main repository.
-    if info["cwd"] and os.path.isfile(os.path.join(info["cwd"], ".git")):
+    info["repos"] = repos_used(entries)
+    primary = next((r for r in info["repos"] if r["edited"]), info["repos"][0] if info["repos"] else None)
+    if primary:
+        info["repo"] = primary["path"]
+        info["branch"] = primary["branch"]
+        info["worktree"] = primary["path"] if primary["worktree"] else None
+    elif info["cwd"] and os.path.isfile(os.path.join(info["cwd"], ".git")):
         info["worktree"] = info["cwd"]
     return info
 
