@@ -669,3 +669,20 @@ def test_get_session_events_respects_max_chars(fake):
     out = json.loads(text(call("get_session_events", {"sid": SID, "max_chars": 1500})))
     assert [e["uuid"] for e in out["events"]] == ["7", "8", "9"]
     assert out["omitted_for_size"] == 7
+
+
+def test_wait_session_follows_the_current_turn_without_sending(actions, monkeypatch):
+    actions.tail_events = [
+        {"uuid": "u1", "type": "user", "message": {"content": "go"}},
+        {"uuid": "a1", "type": "assistant", "message": {"content": "working"}},
+    ]
+    seen = {}
+
+    def fake_wait(client, sid, cursor, timeout_s, initial_events=None, stop_on_pending=True):
+        seen.update(cursor=cursor, initial=[e["uuid"] for e in initial_events], stop=stop_on_pending)
+        return {"status": "idle", "response": "done", "tools_used": []}
+
+    monkeypatch.setattr(server.control, "wait_for_reply", fake_wait)
+    assert tool("wait_session", {"sid": "01A", "timeout_s": 5})["status"] == "idle"
+    assert seen == {"cursor": "a1", "initial": ["a1"], "stop": False}
+    assert actions.sent == []

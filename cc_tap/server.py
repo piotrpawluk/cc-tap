@@ -734,6 +734,42 @@ async def send_message(
     return await asyncio.to_thread(_errors(_send_message, "send_message"), sid, text, wait, timeout_s, queue)
 
 
+def _wait_session(sid: str, timeout_s: int, through_permission: bool) -> str:
+    sid = _resolve_sid(sid, "")
+    raw = _with_retry(lambda c: c.get_session(sid))
+    full_id = raw.get("id", sid)
+    tail, info = _tail(full_id, want=lambda e: e.get("type") == "user", n=1)
+    if not info["complete"]:
+        raise ToolError("timeout", _incomplete_note(info), "Call again with the same arguments.")
+    cursor = tail[-1].get("uuid", "") if tail else ""
+    result = control.wait_for_reply(
+        _get_client(),
+        full_id,
+        cursor,
+        timeout_s,
+        initial_events=control.current_turn(tail),
+        stop_on_pending=not through_permission,
+    )
+    return _dumps(result)
+
+
+@mcp.tool()
+async def wait_session(sid: str, timeout_s: int = 120, through_permission: bool = True) -> str:
+    """Wait for the current turn of a session to end, without sending anything.
+
+    Use it after send_message returned waiting_permission or timed out: the result covers the
+    whole current turn, including a permission request the user denied (permission_denied)
+    and tool calls stopped by a rule (tools_blocked).
+
+    Args:
+        sid: The session ID (with or without 'session_' prefix).
+        timeout_s: How long to wait (default 120).
+        through_permission: Keep waiting while the session waits for the user's decision
+            (default true). If false, return as soon as a request is waiting.
+    """
+    return await asyncio.to_thread(_errors(_wait_session), sid, timeout_s, through_permission)
+
+
 def _interrupt_session(sid: str) -> str:
     sid = _resolve_sid(sid, "")
     raw = _with_retry(lambda c: c.get_session(sid))

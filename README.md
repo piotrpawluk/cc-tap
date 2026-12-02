@@ -64,6 +64,7 @@ Add to `claude_desktop_config.json`:
 | `set_meta` | Set `jira_key`, `stage`, `mr_url` of a session (stored locally, audited) |
 | `read_session` | Recent conversation; `before` (event ID or ISO time) reaches older parts, `max_chars` bounds the size |
 | `send_message` | Send a message; with `wait` returns the reply, or `waiting_permission` / `waiting_question` with `pending`. Refuses a running session unless `queue` is set |
+| `wait_session` | Wait for the current turn to end without sending anything; reports denied requests and blocked tool calls |
 | `interrupt_session` | Ask a session to stop its current turn (experimental) |
 | `start_session` | Start a background Claude Code session with Remote Control in an allowed directory |
 | `get_session_events`, `list_sessions_raw`, `probe_events` | Diagnostics: raw events and raw API objects |

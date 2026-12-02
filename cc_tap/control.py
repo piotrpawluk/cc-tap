@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 from collections.abc import Callable
@@ -153,9 +154,42 @@ def _outcome(events: list[dict], tools: list[str]) -> dict:
     denied). That shows only in its reply; an empty tools_used is the hint to read it closely.
     """
     out: dict = {"tools_used": list(dict.fromkeys(tools))}
+    blocked = blocked_tools(events)
+    if blocked:
+        out["tools_blocked"] = blocked
     denied = denials(events)
     if denied:
         out["permission_denied"] = denied
+    return out
+
+
+_DENIED_RESULT_RE = re.compile(r"(?i)permission\b.{0,80}\bdenied|\bdenied by\b|was blocked")
+
+
+def blocked_tools(events: list[dict]) -> list[dict]:
+    """Tool calls that did not run because a permission rule or the user refused them.
+
+    Found in the tool results the session received, so it covers deny rules (which raise no
+    permission request) as well as the user's own refusals.
+    """
+    calls: dict[str, dict] = {}
+    out = []
+    for event in events:
+        content = (event.get("message") or {}).get("content", [])
+        if not isinstance(content, list) or event.get("parent_tool_use_id"):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                calls[str(block.get("id"))] = block
+            elif block.get("type") == "tool_result":
+                inner = block.get("content", "")
+                text = inner if isinstance(inner, str) else json.dumps(inner, default=str, ensure_ascii=False)
+                if _DENIED_RESULT_RE.search(text):
+                    call = calls.get(str(block.get("tool_use_id")), {})
+                    described = model.describe_action(str(call.get("name") or "?"), call.get("input"))
+                    out.append({"text": described["text"], "message": text[:200]})
     return out
 
 
@@ -173,17 +207,37 @@ def wait_for_reply(
     grace_s: float = 4.0,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    initial_events: list[dict] | None = None,
+    stop_on_pending: bool = True,
 ) -> dict:
     """Follow a session from `cursor` until its turn ends, it waits for the user, or time runs out.
 
     A tool request counts as waiting only after it has stayed unanswered for `grace_s`:
-    requests allowed automatically are answered within moments.
+    requests allowed automatically are answered within moments. `initial_events` are events
+    of the current turn that were already read; with `stop_on_pending` false a request
+    waiting for the user does not end the wait.
     """
     deadline = clock() + timeout_s
     seen = {cursor}
     events: list[dict] = []
     texts: list[str] = []
     tools: list[str] = []
+
+    def take(event: dict) -> dict | None:
+        events.append(event)
+        text = _assistant_text(event)
+        if text:
+            texts.append(text)
+        tools.extend(_tools_used(event))
+        if event.get("type") == "result":
+            status = "error" if event.get("is_error") else "idle"
+            return {"status": status, "response": _joined(texts), **_outcome(events, tools)}
+        return None
+
+    for event in initial_events or []:
+        done = take(event)
+        if done:
+            return done
     waiting_since: float | None = None
     while clock() < deadline:
         sleep(poll_s)
@@ -195,15 +249,10 @@ def wait_for_reply(
             for event in fresh:
                 seen.add(event.get("uuid"))
                 cursor = event.get("uuid") or cursor
-                events.append(event)
-                text = _assistant_text(event)
-                if text:
-                    texts.append(text)
-                tools.extend(_tools_used(event))
-                if event.get("type") == "result":
-                    status = "error" if event.get("is_error") else "idle"
-                    return {"status": status, "response": _joined(texts), **_outcome(events, tools)}
-        waiting = unanswered_requests(events)
+                done = take(event)
+                if done:
+                    return done
+        waiting = unanswered_requests(events) if stop_on_pending else []
         if not waiting:
             waiting_since = None
         elif waiting_since is None:
@@ -216,12 +265,30 @@ def wait_for_reply(
                 "response_so_far": _joined(texts),
                 **_outcome(events, tools),
             }
-    return {
+    out = {
         "status": "running",
         "timed_out": True,
         "response_so_far": _joined(texts),
         **_outcome(events, tools),
     }
+    still_waiting = unanswered_requests(events)
+    if still_waiting:
+        pending = describe_pending(still_waiting[0])
+        out.update({"status": f"waiting_{pending['kind']}", "pending": pending})
+    return out
+
+
+def current_turn(events: list[dict]) -> list[dict]:
+    """The events after the newest message a person or the orchestrator typed."""
+    for index in range(len(events) - 1, -1, -1):
+        event = events[index]
+        content = (event.get("message") or {}).get("content", "")
+        typed = isinstance(content, str) or any(
+            isinstance(b, dict) and b.get("type") == "text" for b in content
+        )
+        if event.get("type") == "user" and typed:
+            return events[index + 1 :]
+    return events
 
 
 def start_command(config: dict, prompt: str, title: str, permission_mode: str) -> list[str]:

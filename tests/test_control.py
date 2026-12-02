@@ -234,6 +234,98 @@ def test_example_session_settings_are_valid_and_block_production():
 
     path = pathlib.Path(__file__).parent.parent / "examples" / "session-settings.aoa.json"
     permissions = json.loads(path.read_text())["permissions"]
-    assert "Bash(*aoa_prod_deploy*)" in permissions["deny"]
+    assert "Bash(*prod_aoa_deploy*)" in permissions["deny"]
+    assert not any("stg_aoa_deploy" in rule or "qa_aoa_deploy" in rule for rule in permissions["deny"])
     assert "Bash(*jobs/*/play*)" in permissions["deny"]
     assert not set(permissions["deny"]) & set(permissions["ask"])
+
+
+def tool_use(uuid, tool_id, command):
+    block = {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": command}}
+    return {"uuid": uuid, "type": "assistant", "message": {"content": [block]}}
+
+
+def tool_result(uuid, tool_id, text):
+    block = {"type": "tool_result", "tool_use_id": tool_id, "is_error": True, "content": text}
+    return {"uuid": uuid, "type": "user", "message": {"content": [block]}}
+
+
+def test_call_stopped_by_a_deny_rule_is_reported_as_blocked():
+    events = [
+        tool_use("1", "t1", "echo prod_aoa_deploy"),
+        tool_result("2", "t1", "Permission to use Bash with command echo prod_aoa_deploy has been denied."),
+        tool_use("3", "t2", "ls"),
+        tool_result("4", "t2", "README.md"),
+        assistant("5", "blocked"),
+        {"uuid": "6", "type": "result"},
+    ]
+    out = wait(Stream([events]))
+    assert out["status"] == "idle"
+    assert out["tools_blocked"] == [
+        {
+            "text": "Bash: echo prod_aoa_deploy",
+            "message": "Permission to use Bash with command echo prod_aoa_deploy has been denied.",
+        }
+    ]
+
+
+def test_waiting_through_a_permission_request_until_the_turn_ends():
+    denied = {
+        "uuid": "3",
+        "type": "control_response",
+        "response": {"request_id": "r1", "response": {"behavior": "deny"}},
+    }
+    stream = Stream(
+        [[], [], [], [], [], [denied, assistant("4", "skipped"), {"uuid": "5", "type": "result"}]]
+    )
+    ticks = iter(range(10_000))
+    out = control.wait_for_reply(
+        stream,
+        SID,
+        "c0",
+        100,
+        sleep=lambda s: None,
+        clock=lambda: next(ticks),
+        initial_events=[tool_request("2", "r1")],
+        stop_on_pending=False,
+    )
+    assert out["status"] == "idle"
+    assert out["permission_denied"] == [{"text": "Bash: helm upgrade x", "message": ""}]
+
+
+def test_timeout_while_a_request_is_waiting_says_so():
+    ticks = iter(range(10_000))
+    out = control.wait_for_reply(
+        Stream([]),
+        SID,
+        "c0",
+        5,
+        sleep=lambda s: None,
+        clock=lambda: next(ticks),
+        initial_events=[tool_request("2", "r1")],
+        stop_on_pending=False,
+    )
+    assert out["status"] == "waiting_permission"
+    assert out["timed_out"] is True
+    assert out["pending"]["request_id"] == "r1"
+
+
+def test_turn_that_already_ended_returns_at_once():
+    stream = Stream([])
+    out = wait_initial(stream, [assistant("1", "done"), {"uuid": "2", "type": "result"}])
+    assert out["status"] == "idle"
+    assert out["response"] == "done"
+    assert stream.cursors == []
+
+
+def wait_initial(stream, initial):
+    ticks = iter(range(10_000))
+    return control.wait_for_reply(
+        stream, SID, "c0", 100, sleep=lambda s: None, clock=lambda: next(ticks), initial_events=initial
+    )
+
+
+def test_current_turn_starts_after_the_newest_typed_message():
+    typed = {"type": "user", "message": {"content": "go"}}
+    events = [typed, assistant("1", "a"), typed, tool_use("2", "t", "ls"), tool_result("3", "t", "ok")]
+    assert [e.get("uuid") for e in control.current_turn(events)] == ["2", "3"]
