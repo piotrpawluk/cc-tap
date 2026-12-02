@@ -59,7 +59,7 @@ def fake(monkeypatch):
     client = FakeClient()
     monkeypatch.setattr(server, "_get_client", lambda: client)
 
-    def tail(session_id, want=None, n=50):
+    def tail(session_id, want=None, n=50, budget_s=45.0):
         client.seen.append(session_id)
         return client.tail_events, client.tail_info
 
@@ -295,13 +295,20 @@ SESSIONS = [
         "status_bucket": "blocked",
         "updated_at": "2999-01-03T00:00:00Z",
         "post_turn_summary": {"needs_action": "Approve deploy to QA", "status_detail": "PC-866 MR open"},
+        "external_metadata": {
+            "pending_action": {
+                "tool_name": "Bash",
+                "input": {"command": "glab ci trigger 4711"},
+                "request_id": "r1",
+            }
+        },
     },
     {
         "id": "session_01B",
         "title": "posts",
         "environment_kind": "bridge",
         "connection_status": "disconnected",
-        "session_status": "archived",
+        "session_status": "idle",
         "updated_at": "2999-01-02T00:00:00Z",
     },
     {
@@ -403,7 +410,7 @@ def test_set_meta_then_board(v2, tmp_path):
         "status": "waiting_permission",
         "title": "service-account-jira-auth",
         "sid": "session_01A",
-        "pending": "Approve deploy to QA",
+        "pending": "Bash: glab ci trigger 4711",
         "mr_url": "https://gl/mr/1",
     }
     assert rows[1]["title"] == "posts"
@@ -471,6 +478,7 @@ def actions(v2, monkeypatch):
         v2, "send_message", lambda sid, msg, mid=None: v2.sent.append((sid, msg)), raising=False
     )
     monkeypatch.setattr(v2, "send_presence", lambda sid: 20, raising=False)
+    monkeypatch.setattr(server, "_picked_up", lambda client, sid, cursor, timeout_s: True)
     return v2
 
 
@@ -490,9 +498,15 @@ def test_send_message_tags_the_text_and_audits_without_content(actions, tmp_path
     assert entry["summary"].startswith("sha256:")
 
 
+def working(monkeypatch):
+    """Make the first fixture session look like it is in the middle of a turn."""
+    monkeypatch.setitem(SESSIONS[0], "status_bucket", "working")
+    monkeypatch.setitem(SESSIONS[0], "external_metadata", {})
+
+
 def test_send_message_refuses_offline_and_busy_sessions(actions, monkeypatch):
     assert tool("send_message", {"sid": "01B", "text": "hi"})["error"]["code"] == "offline"
-    monkeypatch.setitem(SESSIONS[0], "status_bucket", "working")
+    working(monkeypatch)
     actions.tail_events = [{"uuid": "1", "type": "assistant", "message": {"content": "working"}}]
     assert tool("send_message", {"sid": "01A", "text": "hi"})["error"]["code"] == "busy"
     assert actions.sent == []
@@ -500,7 +514,7 @@ def test_send_message_refuses_offline_and_busy_sessions(actions, monkeypatch):
 
 
 def test_send_message_is_not_busy_once_the_turn_has_ended(actions, monkeypatch):
-    monkeypatch.setitem(SESSIONS[0], "status_bucket", "working")
+    working(monkeypatch)
     actions.tail_events = [{"uuid": "1", "type": "assistant"}, {"uuid": "2", "type": "result"}]
     assert tool("send_message", {"sid": "01A", "text": "hi"})["status"] == "sent"
 
@@ -510,7 +524,7 @@ def test_send_message_wait_returns_the_reply(actions, monkeypatch):
     monkeypatch.setattr(
         server.control,
         "wait_for_reply",
-        lambda client, sid, cursor, timeout_s: {
+        lambda client, sid, cursor, timeout_s, **kw: {
             "status": "idle",
             "response": f"after {cursor} in {timeout_s}s",
         },
@@ -537,7 +551,7 @@ def test_interrupt_session_on_a_session_that_is_not_running(actions):
 
 
 def test_interrupt_session_does_not_claim_an_interrupt_it_cannot_show(actions, monkeypatch):
-    monkeypatch.setitem(SESSIONS[0], "status_bucket", "working")
+    working(monkeypatch)
     actions.tail_events = [{"uuid": "c0", "type": "user"}]
 
     def interrupt(sid):
@@ -676,16 +690,143 @@ def test_wait_session_follows_the_current_turn_without_sending(actions, monkeypa
         {"uuid": "u1", "type": "user", "message": {"content": "go"}},
         {"uuid": "a1", "type": "assistant", "message": {"content": "working"}},
     ]
-    seen = {}
+    polled = []
 
-    def fake_wait(client, sid, cursor, timeout_s, initial_events=None, stop_on_pending=True):
-        seen.update(cursor=cursor, initial=[e["uuid"] for e in initial_events], stop=stop_on_pending)
-        return {"status": "idle", "response": "done", "tools_used": []}
+    def page(sid, params=None):
+        polled.append(params)
+        return {
+            "data": [
+                {"uuid": "a2", "type": "assistant", "message": {"content": "done"}},
+                {"uuid": "r", "type": "result"},
+            ]
+        }
+
+    monkeypatch.setattr(actions, "get_events_page", page)
+    monkeypatch.setattr(server.time, "sleep", lambda s: None)
+    out = tool("wait_session", {"sid": "01A", "timeout_s": 5})
+    assert out["status"] == "idle"
+    assert out["response"] == "working\n\ndone"
+    assert polled == [{"after_id": "a1"}]
+    assert actions.sent == []
+
+
+def test_waits_are_capped_below_the_bridge_limit(actions, monkeypatch):
+    actions.tail_events = [{"uuid": "c0", "type": "result"}]
+    asked = {}
+
+    def fake_wait(client, sid, cursor, timeout_s, **kw):
+        asked["timeout_s"] = timeout_s
+        return {"status": "running", "timed_out": True, "response_so_far": "", "tools_used": []}
 
     monkeypatch.setattr(server.control, "wait_for_reply", fake_wait)
-    assert tool("wait_session", {"sid": "01A", "timeout_s": 5})["status"] == "idle"
-    assert seen == {"cursor": "a1", "initial": ["a1"], "stop": False}
+    out = tool("send_message", {"sid": "01A", "text": "go", "wait": True, "timeout_s": 240})
+    assert asked["timeout_s"] == 110
+    assert out["timeout_capped_to"] == 110
+    assert out["status"] == "running"
+
+
+def test_message_nobody_picks_up_is_an_offline_error_not_sent(actions, monkeypatch, tmp_path):
+    monkeypatch.setattr(server, "_picked_up", lambda client, sid, cursor, timeout_s: False)
+    monkeypatch.setitem(SESSIONS[0], "updated_at", "2026-12-02T17:11:00Z")
+    out = tool("send_message", {"sid": "01A", "text": "go"})
+    assert out["error"]["code"] == "offline"
+    assert out["delivered"] is True
+    assert out["picked_up"] is False
+    assert out["message_id"]
+    assert len(actions.sent) == 1
+    # From now on the session is shown as offline, whatever the session list says.
+    listed_now = {s["sid"]: s for s in listed({"updated_after": "1970-01-01"})["sessions"]}
+    assert listed_now["session_01A"]["status"] == "offline"
+    assert listed_now["session_01A"]["worker_alive"] is False
+    assert "not_picked_up" in (tmp_path / "audit.jsonl").read_text()
+
+
+def test_wait_without_any_sign_of_life_is_an_offline_error(actions, monkeypatch):
+    actions.tail_events = [{"uuid": "c0", "type": "result"}]
+    quiet = {
+        "status": "running",
+        "timed_out": True,
+        "response_so_far": "",
+        "tools_used": [],
+        "no_worker_activity": True,
+    }
+    monkeypatch.setattr(server.control, "wait_for_reply", lambda client, sid, cursor, timeout_s, **kw: quiet)
+    out = tool("send_message", {"sid": "01A", "text": "go", "wait": True})
+    assert out["error"]["code"] == "offline"
+    assert out["picked_up"] is False
+
+
+def test_retry_with_the_same_message_id_is_not_delivered_twice(actions, monkeypatch):
+    mid = "11111111-2222-3333-4444-555555555555"
+    actions.tail_events = [
+        {"uuid": mid, "type": "user", "message": {"content": "[orchestrator] go"}},
+        {"uuid": "a1", "type": "assistant", "message": {"content": "done"}},
+        {"uuid": "r1", "type": "result"},
+    ]
+    out = tool("send_message", {"sid": "01A", "text": "go", "wait": True, "message_id": mid})
+    assert out["duplicate"] is True
+    assert out["status"] == "idle"
+    assert out["response"] == "done"
     assert actions.sent == []
+    assert (
+        tool("send_message", {"sid": "01A", "text": "go", "message_id": "nope"})["error"]["code"]
+        == "invalid_argument"
+    )
+
+
+def test_wait_any_returns_the_first_finished_session(actions, monkeypatch):
+    actions.tail_events = [{"uuid": "u1", "type": "user", "message": {"content": "go"}}]
+
+    def page(sid, params=None):
+        if sid == "session_01C":
+            return {
+                "data": [
+                    {"uuid": "a", "type": "assistant", "message": {"content": "ready"}},
+                    {"uuid": "r", "type": "result"},
+                ]
+            }
+        return {"data": []}
+
+    monkeypatch.setattr(actions, "get_events_page", page)
+    monkeypatch.setattr(server.control.time, "sleep", lambda s: None)
+    out = tool("wait_any", {"sids": ["01A", "01C"], "timeout_s": 5})
+    assert out["sid"] == "session_01C"
+    assert out["response"] == "ready"
+    assert out["others"] == {"session_01A": {"status": "running"}}
+    assert tool("wait_any", {"sids": []})["error"]["code"] == "invalid_argument"
+
+
+def test_listing_remembers_what_events_show(v2):
+    v2.tail_events = [
+        {"type": "system", "subtype": "status", "permissionMode": "bypassPermissions"},
+        {
+            "uuid": "a1",
+            "type": "assistant",
+            "created_at": "2999-01-03T00:00:00Z",
+            "message": {"content": "Opened https://gitlab.com/g/p/-/merge_requests/199"},
+        },
+    ]
+    first = {s["sid"]: s for s in listed()["sessions"]}["session_01A"]
+    assert first["permission_mode"] == "bypassPermissions"
+    assert first["last_assistant_at"] == "2999-01-03T00:00:00Z"
+    assert first["meta"]["mr_urls"] == ["https://gitlab.com/g/p/-/merge_requests/199"]
+    assert first["meta"]["mr_url"] == "https://gitlab.com/g/p/-/merge_requests/199"
+    row = next(r for r in json.loads(text(call("board", {})))["rows"] if r["sid"] == "session_01A")
+    assert row["bypass"] is True
+    # Unchanged sessions are not read again.
+    v2.seen.clear()
+    listed()
+    assert v2.seen == []
+
+
+def test_derived_jira_key_survives_when_its_source_text_changes(v2, monkeypatch):
+    assert {s["sid"]: s for s in listed()["sessions"]}["session_01A"]["meta"]["jira_key"] == "PC-866"
+    monkeypatch.setitem(SESSIONS[0], "post_turn_summary", {"status_detail": "brainstorm!200 green"})
+    monkeypatch.setitem(SESSIONS[0], "updated_at", "2999-01-04T00:00:00Z")
+    again = {s["sid"]: s for s in listed()["sessions"]}["session_01A"]
+    assert again["meta"]["jira_key"] == "PC-866"
+    cleared = json.loads(text(call("set_meta", {"sid": "01A", "jira_key": "-"})))
+    assert cleared["meta"]["jira_key"] is None
 
 
 def test_turn_outcome_is_audited_when_something_was_stopped(actions, monkeypatch, tmp_path):
@@ -696,7 +837,9 @@ def test_turn_outcome_is_audited_when_something_was_stopped(actions, monkeypatch
         "tools_used": ["Bash"],
         "permission_denied": [{"text": "x"}],
     }
-    monkeypatch.setattr(server.control, "wait_for_reply", lambda client, sid, cursor, timeout_s: outcome)
+    monkeypatch.setattr(
+        server.control, "wait_for_reply", lambda client, sid, cursor, timeout_s, **kw: outcome
+    )
     tool("send_message", {"sid": "01A", "text": "go", "wait": True})
     last = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])
     assert last["summary"] == "turn: blocked_by_policy=0 denied_by_user=1"

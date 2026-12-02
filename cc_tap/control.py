@@ -27,6 +27,11 @@ DEFAULT_CONFIG = {
     # Jobs the guard hook never lets a session run, and jobs it lets through without asking.
     "guard_production_jobs": ["prod_aoa_deploy"],
     "guard_allowed_jobs": ["qa_aoa_deploy", "stg_aoa_deploy"],
+    # Longest wait of one tool call. The bridge cuts calls off at about 140 s; staying below it
+    # lets cc-tap return its own result instead of an error that says nothing.
+    "max_wait_s": 110,
+    # How long a sent message may go unnoticed before the session is taken to have no process.
+    "pickup_timeout_s": 25,
     # Pass --remote-control to started sessions; without Remote Control cc-tap cannot see them.
     "start_with_remote_control": True,
 }

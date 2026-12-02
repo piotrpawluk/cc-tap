@@ -298,9 +298,70 @@ def _fit(lines: list[str], max_chars: int) -> tuple[list[str], int]:
     return kept, len(lines) - len(kept)
 
 
-def _tail(session_id: str, want=None, n: int = 50) -> tuple[list[dict], dict]:
+def _tail(session_id: str, want=None, n: int = 50, budget_s: float = 45.0) -> tuple[list[dict], dict]:
     """Most recent events of a session (oldest first) and how they were read."""
-    return _with_retry(lambda c: read_tail(c, CursorStore(), session_id, want=want, n=n))
+    return _with_retry(lambda c: read_tail(c, CursorStore(), session_id, want=want, n=n, budget_s=budget_s))
+
+
+def _remember(session_id: str, facts: dict) -> dict:
+    """Merge facts observed about a session into its stored meta; returns the meta."""
+    store = model.MetaStore()
+    meta = store.get(session_id)
+    meta["observed"] = model.merge_observed(meta.get("observed"), facts)
+    store.set(session_id, meta)
+    return meta
+
+
+def _observe_session(session_id: str, as_of: str = "", budget_s: float = 20.0) -> dict | None:
+    """Read the recent events of a session and remember what they show; None if not caught up."""
+    events, info = _tail(session_id, n=1, budget_s=budget_s)
+    if not info["complete"]:
+        return None
+    return _remember(session_id, {**control.observe(events), "as_of": as_of})
+
+
+ENRICH_MAX_SESSIONS = 8
+ENRICH_BUDGET_S = 12.0
+ENRICH_RECENT_S = 48 * 3600
+
+
+def _enrich(raws: list[dict]) -> None:
+    """Refresh what cc-tap has observed about the sessions that changed since it last looked.
+
+    The session list says nothing about permission mode, background tasks, the last message
+    or merge request links; those come from events. Only live or recently active local
+    sessions are read, a few per call and within a time budget.
+    """
+    meta = model.MetaStore()
+    deadline = time.monotonic() + ENRICH_BUDGET_S
+    done = 0
+    for raw in sorted(raws, key=lambda r: r.get("updated_at") or "", reverse=True):
+        if done >= ENRICH_MAX_SESSIONS or time.monotonic() > deadline:
+            break
+        recent = time.time() - model.epoch(raw.get("updated_at", "")) < ENRICH_RECENT_S
+        if not (model.worker_alive(raw) or recent):
+            continue
+        observed = meta.get(raw["id"]).get("observed") or {}
+        if observed.get("as_of") == raw.get("updated_at"):
+            continue
+        try:
+            _observe_session(raw["id"], as_of=raw.get("updated_at") or "", budget_s=5.0)
+        except (req_lib.RequestException, ValueError):
+            logger.info("could not read events of %s", raw.get("id"), exc_info=True)
+        done += 1
+
+
+def _keep_derived_jira_key(session: dict, meta: dict) -> None:
+    """Store an issue key found in passing, so it survives when its source text changes.
+
+    A key read from a turn summary disappears when the next turn writes a new summary.
+    """
+    if "jira_key" not in meta and session["meta"]["jira_key"]:
+        store = model.MetaStore()
+        stored = store.get(session["sid"])
+        if "jira_key" not in stored:
+            stored.update({"jira_key": session["meta"]["jira_key"], "jira_key_source": "derived"})
+            store.set(session["sid"], stored)
 
 
 def _incomplete_note(info: dict) -> str:
@@ -363,13 +424,13 @@ DEFAULT_RECENT_DAYS = 14
 class ToolError(Exception):
     """An error with the fixed shape {code, message, hint}."""
 
-    def __init__(self, code: str, message: str, hint: str = ""):
+    def __init__(self, code: str, message: str, hint: str = "", **extra):
         super().__init__(message)
-        self.code, self.message, self.hint = code, message, hint
+        self.code, self.message, self.hint, self.extra = code, message, hint, extra
 
 
-def _error(code: str, message: str, hint: str = "") -> str:
-    return _dumps({"error": {"code": code, "message": message, "hint": hint}})
+def _error(code: str, message: str, hint: str = "", **extra) -> str:
+    return _dumps({"error": {"code": code, "message": message, "hint": hint}, **extra})
 
 
 def _errors(fn, audit_as: str = ""):
@@ -379,7 +440,7 @@ def _errors(fn, audit_as: str = ""):
     tool's first argument (the sid, or the cwd for start_session) as its subject.
     """
 
-    def refused(args, code: str, message: str, hint: str = "") -> str:
+    def refused(args, code: str, message: str, hint: str = "", **extra) -> str:
         if audit_as:
             subject = str(args[0]) if args else ""
             content = (
@@ -389,14 +450,14 @@ def _errors(fn, audit_as: str = ""):
                 model.audit(audit_as, "", f"{subject} prompt {content}".strip(), f"refused: {code}")
             else:
                 model.audit(audit_as, subject, content, f"refused: {code}")
-        return _error(code, message, hint)
+        return _error(code, message, hint, **extra)
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
         except ToolError as e:
-            return refused(args, e.code, e.message, e.hint)
+            return refused(args, e.code, e.message, e.hint, **e.extra)
         except ValueError as e:
             return refused(args, "invalid_argument", str(e))
         except req_lib.HTTPError as e:
@@ -448,8 +509,14 @@ def _session_objects(origin: str, updated_after: str) -> tuple[list[dict], int]:
     for info in local.values():
         if uses[info.get("transcript")] > 1:
             info.pop("transcript_modified_at", None)
+    _enrich(local_raws)
     meta = model.MetaStore()
-    sessions = [model.build(r, local.get(r["id"]), meta.get(r["id"])) for r in raws]
+    sessions = []
+    for r in raws:
+        stored = meta.get(r["id"])
+        session = model.build(r, local.get(r["id"]), stored)
+        _keep_derived_jira_key(session, stored)
+        sessions.append(session)
     sessions = [s for s in sessions if model.epoch(s["last_activity_at"] or "") >= cutoff]
     sessions.sort(key=lambda s: s["last_activity_at"] or "", reverse=True)
     return sessions, unlinked
@@ -542,6 +609,8 @@ def board(cwd_prefix: str = "", updated_after: str = "") -> str:
             row["pending"] = s["pending"]["text"][:80]
         if s["meta"]["mr_url"]:
             row["mr_url"] = s["meta"]["mr_url"]
+        if s["permission_mode"] in model.BYPASS_MODES:
+            row["bypass"] = True  # this session runs without permission prompts
         rows.append(row)
     rows.sort(key=lambda r: (r["jira_key"] is None, r["jira_key"] or ""))
     out: dict = {"rows": rows}
@@ -568,7 +637,15 @@ def get_session(sid: str) -> str:
             lambda c: local_info(c, full_id, LinkStore(), CursorStore(), created_at=created_at)
         )
     ext = raw.get("external_metadata") or {}
-    out = model.build(raw, local, model.MetaStore().get(raw.get("id", sid)))
+    full_id = raw.get("id", sid)
+    caught_up = True
+    if model.origin(raw) == "local":
+        caught_up = _observe_session(full_id, as_of=raw.get("updated_at") or "") is not None
+    stored = model.MetaStore().get(full_id)
+    out = model.build(raw, local, stored)
+    _keep_derived_jira_key(out, stored)
+    if not caught_up:
+        out["warning"] = "Still reading this session's history; fields read from its events may be stale."
     out["model"] = ext.get("last_served_model") or ext.get("model") or raw.get("configured_model")
     out["usage"] = ext.get("usage")
     out["context_usage"] = ext.get("context_usage")
@@ -602,10 +679,15 @@ def set_meta(sid: str, jira_key: str = "", stage: str = "", mr_url: str = "") ->
     meta = store.get(raw["id"])
     changes = {k: v for k, v in (("jira_key", jira_key), ("stage", stage), ("mr_url", mr_url)) if v}
     for key, value in changes.items():
-        if value == "-":
-            meta.pop(key, None)
-        else:
+        if value != "-":
             meta[key] = value
+        elif key == "jira_key":
+            meta[key] = None  # cleared on purpose: do not derive one again
+            meta.pop("jira_key_source", None)
+        else:
+            meta.pop(key, None)
+    if jira_key and jira_key != "-":
+        meta.pop("jira_key_source", None)
     store.set(raw["id"], meta)
     model.audit("set_meta", raw["id"], json.dumps(changes, ensure_ascii=False), "ok")
     local = model.origin(raw) == "local" and LinkStore().get(raw["id"])
@@ -854,110 +936,269 @@ def _audit_turn(tool: str, sid: str, result: dict) -> None:
         model.audit(tool, sid, summary, str(result.get("status")))
 
 
-def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool) -> str:
-    sid = _resolve_sid(sid, "")
-    if not text.strip():
-        raise ValueError("text is empty")
-    raw = _with_retry(lambda c: c.get_session(sid))
-    full_id = raw.get("id", sid)
-    status = model.status(raw)
+def _capped(timeout_s: int, config: dict) -> tuple[int, dict]:
+    """The wait actually used and, if it was shortened, a note for the result."""
+    limit = int(config["max_wait_s"])
+    if timeout_s <= limit:
+        return max(timeout_s, 1), {}
+    return limit, {"timeout_capped_to": limit}
+
+
+def _not_sendable(status: str) -> ToolError | None:
+    if status == "archived":
+        return ToolError(
+            "offline",
+            "The session is archived, so it cannot receive messages.",
+            "Peter has to resume it on the Mac (claude --resume, or the session's own app); then send again.",
+        )
     if status == "offline":
-        raise ToolError(
+        return ToolError(
             "offline",
             "The session's local process is not running, so it cannot receive messages.",
             "Peter has to resume it on the Mac (claude --resume, or the session's own app); then send again.",
         )
-    if status == "archived":
-        raise ValueError("the session is archived")
-    tail, info = None, None
-    if status == "running" and not queue:
-        tail, info = _tail(full_id, n=1)
-        if not (info["complete"] and control.turn_has_ended(tail)):
-            raise ToolError("busy", "The session is in the middle of a turn.", "Wait, or pass queue: true.")
+    return None
 
-    cursor = ""
-    if wait:
-        if tail is None:
-            tail, info = _tail(full_id, n=1)
-        if not info["complete"]:
-            raise ToolError(
-                "timeout", f"Not sent: {_incomplete_note(info)}", "Call again with the same arguments."
-            )
-        cursor = tail[-1].get("uuid", "") if tail else ""
 
+def _no_worker(full_id: str, message_id: str, waited_s: float) -> ToolError:
+    _remember(full_id, {"unanswered_send_at": model._iso(time.time())})
+    model.audit("send_message", full_id, f"message {message_id}", "not_picked_up")
+    return ToolError(
+        "offline",
+        f"The message was stored, but nothing in the session reacted within {waited_s:.0f} s: "
+        "its process is not running.",
+        "Peter has to resume the session. The message may still run when it comes back, so check "
+        "read_session first; to send again safely pass the same message_id.",
+        message_id=message_id,
+        delivered=True,
+        picked_up=False,
+    )
+
+
+def _picked_up(client, full_id: str, cursor: str, timeout_s: float) -> bool:
+    """Whether the session's process shows a sign of life after a message was sent."""
+    deadline = time.monotonic() + timeout_s
+    seen = {cursor}
+    while time.monotonic() < deadline:
+        time.sleep(1.5)
+        page = client.get_events_page(full_id, {"after_id": cursor} if cursor else None)
+        fresh = [e for e in page.get("data", []) if e.get("uuid") not in seen]
+        if any(control.from_worker(e) for e in fresh):
+            return True
+        seen.update(e.get("uuid") for e in fresh)
+        cursor = fresh[-1].get("uuid") or cursor if fresh else cursor
+    return False
+
+
+def _finish_turn(tool: str, full_id: str, result: dict) -> dict:
+    """Bookkeeping after watching a turn: audit, status for a dead process, fresh observations."""
+    if result.pop("no_worker_activity", False):
+        result["status"] = "offline"
+        result["worker_alive"] = False
+        result["note"] = "Nothing came from the session's process while waiting: it is not running."
+        _remember(full_id, {"unanswered_send_at": model._iso(time.time())})
+    else:
+        try:
+            _observe_session(full_id, budget_s=5.0)
+        except (req_lib.RequestException, ValueError):
+            logger.info("could not refresh observations of %s", full_id, exc_info=True)
+    _audit_turn(tool, full_id, result)
+    return result
+
+
+def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool, message_id: str) -> str:
+    sid = _resolve_sid(sid, "")
+    if not text.strip():
+        raise ValueError("text is empty")
+    if message_id and not _UUID_RE.match(message_id):
+        raise ValueError("message_id must be a UUID")
+    raw = _with_retry(lambda c: c.get_session(sid))
+    full_id = raw.get("id", sid)
+    stored = model.MetaStore().get(full_id)
+    status = model.status(raw, stored.get("observed"))
+    refusal = _not_sendable(status)
+    if refusal and model.worker_alive(raw):
+        refusal = None  # marked offline only by an earlier unanswered message: let this one try
+    if refusal:
+        raise refusal
+
+    tail, info = _tail(full_id, n=1)
+    if not info["complete"]:
+        raise ToolError(
+            "timeout", f"Not sent: {_incomplete_note(info)}", "Call again with the same arguments."
+        )
     config = control.load_config()
-    message_id = str(uuid.uuid4())
+    wait_s, capped = _capped(timeout_s, config)
+    client = _get_client()
+
+    already = next((i for i, e in enumerate(tail) if message_id and e.get("uuid") == message_id), None)
+    if already is not None:
+        # The same message was delivered by an earlier call: do not deliver it twice.
+        if not wait:
+            return _dumps({"message_id": message_id, "status": "sent", "duplicate": True})
+        result = control.wait_for_reply(
+            client, full_id, tail[-1].get("uuid", ""), wait_s, initial_events=tail[already + 1 :]
+        )
+        return _dumps(
+            {
+                "message_id": message_id,
+                "duplicate": True,
+                **_finish_turn("send_message", full_id, result),
+                **capped,
+            }
+        )
+
+    if status == "running" and not queue and not control.turn_has_ended(tail):
+        raise ToolError("busy", "The session is in the middle of a turn.", "Wait, or pass queue: true.")
+
+    cursor = tail[-1].get("uuid", "") if tail else ""
+    message_id = message_id or str(uuid.uuid4())
     _with_retry(lambda c: c.send_message(full_id, control.tagged(config, text), message_id))
     model.audit("send_message", full_id, control.digest(text), "sent")
-    client = _get_client()
     try:
         client.send_presence(full_id)
     except req_lib.RequestException:
         logger.info("presence heartbeat failed", exc_info=True)
-    if not wait:
-        return _dumps({"message_id": message_id, "status": "sent"})
 
-    result = control.wait_for_reply(client, full_id, cursor, timeout_s)
-    _audit_turn("send_message", full_id, result)
-    return _dumps({"message_id": message_id, **result})
+    pickup_s = float(config["pickup_timeout_s"])
+    if not wait:
+        if not _picked_up(client, full_id, cursor, pickup_s):
+            raise _no_worker(full_id, message_id, pickup_s)
+        _remember(full_id, {"unanswered_send_at": None, "last_user_at": model._iso(time.time())})
+        return _dumps({"message_id": message_id, "status": "sent", "picked_up": True})
+
+    result = control.wait_for_reply(client, full_id, cursor, wait_s, pickup_timeout_s=pickup_s)
+    if result.get("no_worker_activity"):
+        raise _no_worker(full_id, message_id, pickup_s)
+    _remember(full_id, {"unanswered_send_at": None})
+    return _dumps({"message_id": message_id, **_finish_turn("send_message", full_id, result), **capped})
 
 
 @mcp.tool()
 async def send_message(
-    sid: str, text: str, wait: bool = False, timeout_s: int = 120, queue: bool = False
+    sid: str,
+    text: str,
+    wait: bool = False,
+    timeout_s: int = 100,
+    queue: bool = False,
+    message_id: str = "",
 ) -> str:
     """Send a message to a session, optionally waiting for its reply.
 
     The message is prefixed with the sender tag (default '[orchestrator]') so the session and
     its owner can tell it from the user's own messages. Every call is written to the audit log.
 
+    A message counts as sent only once the session's process reacts to it. If nothing reacts
+    within about 25 s the call returns error 'offline' (with message_id, delivered: true,
+    picked_up: false) instead of 'sent': the process is not running.
+
     Args:
         sid: The session ID (with or without 'session_' prefix).
         text: The message.
         wait: If true, wait until the session finishes its turn, starts waiting for the user
             (status waiting_permission / waiting_question with 'pending'), or timeout_s passes
-            (status running, timed_out true). Otherwise return the message_id at once.
-        timeout_s: How long to wait (default 120).
+            (status running, timed_out true). A turn that ends while background tasks are still
+            running is not finished. Otherwise return once the message was picked up.
+        timeout_s: How long to wait (default 100). Capped at the configured max_wait_s (110) so
+            the call returns its own result before the bridge cuts it off; a capped call says
+            so in timeout_capped_to. Keep waiting with wait_session.
         queue: Send even if the session is in the middle of a turn (otherwise error 'busy').
+        message_id: Optional UUID chosen by the caller. A retry with the same message_id is not
+            delivered twice: if the session already has it, the call only waits for the reply.
     """
-    return await asyncio.to_thread(_errors(_send_message, "send_message"), sid, text, wait, timeout_s, queue)
+    return await asyncio.to_thread(
+        _errors(_send_message, "send_message"), sid, text, wait, timeout_s, queue, message_id
+    )
+
+
+def _watcher_for(full_id: str, through_permission: bool) -> control.TurnWatcher:
+    tail, info = _tail(full_id, want=control.is_typed_message, n=1)
+    if not info["complete"]:
+        raise ToolError("timeout", _incomplete_note(info), "Call again with the same arguments.")
+    cursor = tail[-1].get("uuid", "") if tail else ""
+    return control.TurnWatcher(cursor, control.current_turn(tail), stop_on_pending=not through_permission)
 
 
 def _wait_session(sid: str, timeout_s: int, through_permission: bool) -> str:
     sid = _resolve_sid(sid, "")
     raw = _with_retry(lambda c: c.get_session(sid))
     full_id = raw.get("id", sid)
-    tail, info = _tail(full_id, want=lambda e: e.get("type") == "user", n=1)
-    if not info["complete"]:
-        raise ToolError("timeout", _incomplete_note(info), "Call again with the same arguments.")
-    cursor = tail[-1].get("uuid", "") if tail else ""
-    result = control.wait_for_reply(
-        _get_client(),
-        full_id,
-        cursor,
-        timeout_s,
-        initial_events=control.current_turn(tail),
-        stop_on_pending=not through_permission,
-    )
-    _audit_turn("wait_session", full_id, result)
-    return _dumps(result)
+    wait_s, capped = _capped(timeout_s, control.load_config())
+    watcher = _watcher_for(full_id, through_permission)
+    client = _get_client()
+    deadline = time.monotonic() + wait_s
+    result = watcher.done
+    while result is None and time.monotonic() < deadline:
+        time.sleep(1.5)
+        result = watcher.poll(client, full_id)
+    result = result or watcher.unfinished()
+    if result.get("no_worker_activity") and model.worker_alive(_with_retry(lambda c: c.get_session(full_id))):
+        # A quiet but attached session is simply between turns or in a long step.
+        result.pop("no_worker_activity")
+        result["note"] = "No events arrived while waiting; the session's process is attached."
+    return _dumps({**_finish_turn("wait_session", full_id, result), **capped})
 
 
 @mcp.tool()
-async def wait_session(sid: str, timeout_s: int = 120, through_permission: bool = True) -> str:
+async def wait_session(sid: str, timeout_s: int = 100, through_permission: bool = True) -> str:
     """Wait for the current turn of a session to end, without sending anything.
 
     Use it after send_message returned waiting_permission or timed out: the result covers the
     whole current turn, including a permission request the user denied (permission_denied)
-    and tool calls stopped by a rule (tools_blocked).
+    and tool calls stopped by a rule (tools_blocked). A turn that ended while the session
+    still has background tasks is not over; the wait goes on until the session really stops.
 
     Args:
         sid: The session ID (with or without 'session_' prefix).
-        timeout_s: How long to wait (default 120).
+        timeout_s: How long to wait (default 100; capped at the configured max_wait_s).
         through_permission: Keep waiting while the session waits for the user's decision
             (default true). If false, return as soon as a request is waiting.
     """
     return await asyncio.to_thread(_errors(_wait_session), sid, timeout_s, through_permission)
+
+
+def _full_id(sid: str) -> str:
+    """The session's ID as the API spells it; raises if there is no such session."""
+    resolved = _resolve_sid(sid, "")
+    return _with_retry(lambda c: c.get_session(resolved)).get("id", resolved)
+
+
+def _wait_any(sids: list[str], timeout_s: int, through_permission: bool) -> str:
+    if not sids:
+        raise ValueError("sids is empty")
+    wait_s, capped = _capped(timeout_s, control.load_config())
+    watchers: dict[str, control.TurnWatcher] = {}
+    for sid in sids:
+        full_id = _full_id(sid)
+        watchers[full_id] = _watcher_for(full_id, through_permission)
+    first, result = control.wait_for_any(_get_client(), watchers, wait_s)
+    others = {
+        full_id: {"status": "running", "background_tasks": control._task_names(w.tasks)}
+        if w.tasks
+        else {"status": "running"}
+        for full_id, w in watchers.items()
+        if full_id != first
+    }
+    if first is None:
+        return _dumps({"sid": None, "timed_out": True, "others": others, **capped})
+    return _dumps({"sid": first, **_finish_turn("wait_any", first, result), "others": others, **capped})
+
+
+@mcp.tool()
+async def wait_any(sids: list[str], timeout_s: int = 100, through_permission: bool = False) -> str:
+    """Wait for the first of several sessions to end its turn or start waiting for the user.
+
+    Returns that session's sid with the result of its turn, as wait_session would, and
+    'others' with what is known about the rest. A session whose turn is already over is
+    returned at once, so pass only sessions that are working. On timeout sid is null.
+
+    Args:
+        sids: Session IDs to watch.
+        timeout_s: How long to wait (default 100; capped at the configured max_wait_s).
+        through_permission: If true, a session waiting for the user's decision does not end
+            the wait (default false: it is returned, so the user can be told).
+    """
+    return await asyncio.to_thread(_errors(_wait_any), sids, timeout_s, through_permission)
 
 
 def _interrupt_session(sid: str) -> str:

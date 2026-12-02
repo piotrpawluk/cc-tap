@@ -25,6 +25,7 @@ _NOT_SECRET_NAMES = {
     "sort_key",
     "idempotency_key",
     "public_key",
+    "bypass",
 }
 
 _TOKEN_PATTERNS = [

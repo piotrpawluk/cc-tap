@@ -11,6 +11,7 @@ from cc_tap.tail import CursorStore, state_path
 
 STAGES = ("analysis", "spec_ready", "dev", "mr_open", "merged", "deployed_qa", "done")
 STATUSES = ("running", "idle", "waiting_question", "waiting_permission", "error", "offline", "archived")
+BYPASS_MODES = ("bypassPermissions", "dontAsk")
 PREVIEW_CHARS = 200
 
 _JIRA_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9})-(\d+)\b")
@@ -118,11 +119,39 @@ def describe_action(
     return {"kind": "permission", "text": text[:PREVIEW_CHARS], "request_id": request_id}
 
 
-def pending(raw: dict) -> dict | None:
-    """What the session waits for, or None, from the session list's pending_action."""
+def _state(raw: dict, field: str) -> str:
+    """A status field in lower case without the enum prefix some API views put before it."""
+    value = str(raw.get(field) or "").lower()
+    for prefix in ("session_status_bucket_", "session_status_"):
+        value = value.removeprefix(prefix)
+    return value
+
+
+def worker_alive(raw: dict) -> bool:
+    """Whether a process is attached to the session and can take a message."""
+    if _state(raw, "session_status") == "archived":
+        return False
+    return origin(raw) != "local" or raw.get("connection_status") == "connected"
+
+
+def _turn_ended(raw: dict, observed: dict) -> float:
+    ext = raw.get("external_metadata") or {}
+    return max(
+        epoch((ext.get("turn") or {}).get("ended_at", "")), epoch(observed.get("last_assistant_at") or "")
+    )
+
+
+def pending(raw: dict, observed: dict | None = None) -> dict | None:
+    """What the session waits for, or None.
+
+    A tool waiting for approval comes with the API's pending_action and is a permission
+    request. A session that is merely marked as needing input asked in prose: that is a
+    question, it has no request ID, and it is over once someone has written back.
+    """
+    observed = observed or {}
     ext = raw.get("external_metadata") or {}
     action = ext.get("pending_action")
-    blocked = raw.get("status_bucket") == "blocked" or raw.get("session_status") == "requires_action"
+    blocked = _state(raw, "status_bucket") == "blocked" or _state(raw, "session_status") == "requires_action"
     if not (action or blocked):
         return None
     if isinstance(action, dict):
@@ -135,32 +164,45 @@ def pending(raw: dict) -> dict | None:
         )
         description = action.get("action_description") or action.get("description") or ""
         return describe_action(tool, action.get("input"), description, action.get("request_id"))
-    text = _summary(raw).get("needs_action") or str(action or "")
-    kind = "question" if "question" in text.lower() else "permission"
-    return {"kind": kind, "text": text[:PREVIEW_CHARS], "request_id": None}
+    answered_at = epoch(observed.get("last_user_at") or "")
+    if answered_at and answered_at > _turn_ended(raw, observed):
+        return None
+    text = _summary(raw).get("needs_action") or str(action or "") or "The session is waiting for input."
+    return {"kind": "question", "text": text[:PREVIEW_CHARS], "request_id": None}
 
 
-def status(raw: dict) -> str:
-    is_local = origin(raw) == "local"
-    archived = raw.get("session_status") == "archived"
-    if is_local and (archived or raw.get("connection_status") != "connected"):
-        return "offline"  # the local process is not running; nothing can be sent until it is started
-    if archived:
-        return "archived"
-    waiting = pending(raw)
+def status(raw: dict, observed: dict | None = None) -> str:
+    observed = observed or {}
+    if _state(raw, "session_status") == "archived":
+        return "archived"  # nothing can be sent until the session is resumed
+    if not worker_alive(raw):
+        return "offline"  # the local process is not attached
+    # A message nobody picked up is newer than anything the session did: its process is gone,
+    # whatever the session list still says.
+    unanswered = epoch(observed.get("unanswered_send_at") or "")
+    if unanswered and unanswered >= max(epoch(raw.get("updated_at", "")), _turn_ended(raw, observed)):
+        return "offline"
+    waiting = pending(raw, observed)
     if waiting:
         return f"waiting_{waiting['kind']}"
-    if raw.get("status_bucket") == "failed":
+    if _state(raw, "status_bucket") == "failed":
         return "error"
-    if raw.get("session_status") == "running" or raw.get("status_bucket") == "working":
+    if _state(raw, "session_status") == "running" or _state(raw, "status_bucket") == "working":
         return "running"
+    if observed.get("background_tasks"):
+        return "running"  # between turns, but its background tasks will bring it back
     return "idle"
 
 
 def build(raw: dict, local: dict | None, meta: dict | None) -> dict:
-    """The session object returned by list_sessions, board and get_session."""
+    """The session object returned by list_sessions, board and get_session.
+
+    `meta` is what cc-tap stores for the session; its 'observed' entry holds facts read from
+    the session's events (see control.observe), which the session list does not carry.
+    """
     local = local or {}
     meta = meta or {}
+    observed = meta.get("observed") if isinstance(meta.get("observed"), dict) else {}
     ext = raw.get("external_metadata") or {}
     summary = _summary(raw)
     artifacts = " ".join(str(a.get("title", "")) for a in ext.get("artifacts") or [] if isinstance(a, dict))
@@ -168,25 +210,51 @@ def build(raw: dict, local: dict | None, meta: dict | None) -> dict:
         epoch(raw.get("updated_at", "")),
         epoch((ext.get("turn") or {}).get("ended_at", "")),
         epoch(local.get("transcript_modified_at", "")),
+        epoch(observed.get("last_assistant_at") or ""),
     )
-    preview = summary.get("recent_action") or summary.get("status_detail") or ""
+    preview = summary.get("recent_action") or summary.get("status_detail") or observed.get("preview") or ""
+    if "jira_key" in meta:
+        jira_key = meta["jira_key"]  # set, kept from an earlier sighting, or cleared on purpose
+    else:
+        jira_key = find_jira_key(
+            local.get("branch"), raw.get("title"), summary.get("status_detail"), artifacts
+        )
+    mr_urls = list(
+        dict.fromkeys([*(observed.get("mr_urls") or []), *([meta["mr_url"]] if meta.get("mr_url") else [])])
+    )
     return {
         "sid": raw.get("id", ""),
         "title": raw.get("title") or "Untitled",
         "origin": origin(raw),
-        "status": status(raw),
+        "status": status(raw, observed),
+        "worker_alive": worker_alive(raw) and status(raw, observed) != "offline",
+        "permission_mode": raw.get("permission_mode")
+        or ext.get("permission_mode")
+        or observed.get("permission_mode"),
         "cwd": local.get("cwd"),
+        "repo": local.get("repo"),
         "branch": local.get("branch"),
         "worktree": local.get("worktree"),
+        "repos": local.get("repos") or [],
         "created_at": raw.get("created_at"),
         "last_activity_at": _iso(activity) if activity else None,
+        "last_assistant_at": observed.get("last_assistant_at"),
         "last_message_preview": preview[:PREVIEW_CHARS],
-        "pending": pending(raw),
+        "pending": pending(raw, observed),
         "meta": {
-            "jira_key": meta.get("jira_key")
-            or find_jira_key(local.get("branch"), raw.get("title"), summary.get("status_detail"), artifacts),
+            "jira_key": jira_key,
             "stage": meta.get("stage"),
-            "mr_url": meta.get("mr_url"),
+            "mr_url": meta.get("mr_url") or (mr_urls[-1] if mr_urls else None),
+            "mr_urls": mr_urls,
             "started_by": meta.get("started_by"),
         },
     }
+
+
+def merge_observed(old: dict | None, new: dict) -> dict:
+    """Earlier observations updated with newer ones; merge request links accumulate."""
+    merged = {**(old or {}), **new}
+    urls = [*((old or {}).get("mr_urls") or []), *(new.get("mr_urls") or [])]
+    if urls:
+        merged["mr_urls"] = list(dict.fromkeys(urls))
+    return merged

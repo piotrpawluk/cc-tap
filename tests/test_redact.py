@@ -153,3 +153,7 @@ def test_deploy_report_keeps_commit_hashes_and_image_tags():
 def test_password_on_the_hint_line_is_still_masked():
     assert "Hunter2x" not in redact_text("the password is Hunter2x for now")
     assert "`Hunter2x`" not in redact_text("password: `Hunter2x`")
+
+
+def test_bypass_flag_is_not_a_secret():
+    assert redact({"bypass": True, "pass": "hunter22"}) == {"bypass": True, "pass": MASK}
