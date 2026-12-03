@@ -193,6 +193,7 @@ Zasady:
 - `send_message` z `wait` wraca przy pierwszym oczekującym pytaniu o zgodę. Wynik decyzji Petera odczytuje się potem przez `wait_session`.
 - `start_session` uruchamia `claude --bg` z Remote Control. Sesja działająca w tle sama przenosi się do własnego worktree przed pierwszą edycją pliku, dlatego nie ma parametru `use_worktree`.
 - `branch` w `start_session` jest przekazywany sesji jako polecenie w prompcie, nie wymuszany technicznie.
+- `start_session` od razu wiąże nową sesję z jej transkryptem, żeby decyzje hooka były w audycie podpisane jej `sid` od pierwszego polecenia.
 - Obiekt zwracany przez `start_session` opisuje katalog startowy: `repo` i `branch` są odczytane z dysku, a `permission_mode` to tryb, z którym sesję uruchomiono. Po powiązaniu z transkryptem pola pokazują to, co sesja faktycznie robi.
 - `permission_mode` przyjmuje `default`, `acceptEdits` i `plan`. Tryb `auto` jest dostępny dopiero po włączeniu w konfiguracji. Tryby pomijające zgody nie są oferowane.
 - `interrupt_session` zgłasza `interrupt_confirmed: true` tylko wtedy, gdy zdarzenia sesji pokazują przerwaną turę. Zadania sesji działające w tle nie są zatrzymywane.
@@ -250,7 +251,7 @@ Zasady oceny:
 
 - Hook ocenia sparsowane polecenie, nie fragment tekstu. Słowa w cudzysłowie albo w komentarzu nie są poleceniem: `glab mr note 45 -m "potem glab mr merge"` to komentarz do MR, nie merge.
 - Oceniane jest każde polecenie w linii, także wewnątrz `sh -c`, `eval`, `xargs`, podpowłok i podstawień poleceń. Odmowa gdziekolwiek oznacza odmowę dla całej linii; w przeciwnym razie pytanie gdziekolwiek oznacza pytanie.
-- Zgoda bez pytania zapada tylko wtedy, gdy coś w linii jest wprost dozwolone, a reszta to nieszkodliwe polecenia pomocnicze (`cd`, `echo`, `grep`, `tail`, odczyty gita). Linia `glab ci status && python3 deploy.py` nie dostaje zgody od hooka i idzie zwykłym tokiem.
+- Zgoda bez pytania zapada tylko wtedy, gdy coś w linii jest wprost dozwolone, a reszta to nieszkodliwe polecenia pomocnicze (`cd`, `echo`, `grep`, `tail`, odczyty gita, nagłówek pętli `for`). Linia `glab ci status && python3 deploy.py` nie dostaje zgody od hooka i idzie zwykłym tokiem, ale zostawia w audycie wpis `no decision` z nazwą rozpoznanej reguły. Brak takiego wpisu znaczy, że w linii nie było niczego, o czym hook ma zdanie.
 - Wyjątek od oceny sparsowanego polecenia: nazwa joba produkcyjnego blokuje wszędzie, także jako wartość zmiennej lub argument `echo`. Parser nie prześledzi, dokąd trafi zmienna, więc sama obecność nazwy w linii jest traktowana jako ryzyko.
 - Linia, której nie da się sparsować, a która dotyczy GitLaba, kończy się pytaniem.
 - Odmowa ma pierwszeństwo także przed `--help`: `glab mr merge --help` jest odrzucane.
@@ -341,8 +342,10 @@ Testy wykonuje się przez mostek `remote-devices`, z rozmowy w aplikacji Claude.
 - [x] Każde `start_session` i `send_message`, także odrzucone, zostawia wpis w pliku audytu.
 - [x] `board` zwraca wiersz na sesję z etapem i statusem, w odpowiedzi poniżej 2000 znaków.
 - [ ] Sesja wystartowana przez orkiestratora nie może uruchomić joba `prod_aoa_deploy`. Sprawdzone na poleceniach `echo` (hook odmawia przy nazwie joba i przy API, pyta przy numerze); niesprawdzone na prawdziwym pipeline w komponencie z GitLaba.
-- [ ] `glab ci trigger qa_aoa_deploy` w komponencie z GitLaba przechodzi bez pytania, także z podagenta i w trybie `auto`.
-- [ ] Odpowiedź w wątku MR przez `glab api -X POST …/discussions` i odczyt przez `glab api graphql` przechodzą bez pytania.
+- [x] `glab ci trigger qa_aoa_deploy` w komponencie z GitLaba przechodzi bez pytania i bez odmowy klasyfikatora, także z podagenta; to samo dla tagu `snapshot/`.
+- [x] Odpowiedź w wątku MR przez `glab api -X POST …/discussions` przechodzi bez pytania, a `glab api -X DELETE` pyta.
+- [x] `glab mr merge` w sesji jest odrzucane przez hook z uzasadnieniem.
+- [ ] Odczyt przez `glab api graphql` przechodzi bez pytania.
 - [x] `read_session` w formacie JSON z `since_event_id` oddaje kolejne zdarzenia bez powtórek i braków, także po odczycie z filtrem `roles`.
 - [x] Zdarzenie `tool` zablokowane przez hook ma `outcome: blocked`.
 - [ ] `read_session` na sesji zawierającej token `glpat-...` zwraca go zamaskowany. Pokryte testami jednostkowymi; na żywo potwierdzone tylko maskowanie haseł.

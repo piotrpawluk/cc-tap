@@ -1266,6 +1266,7 @@ async def interrupt_session(sid: str) -> str:
 
 
 START_VISIBLE_TIMEOUT_S = 45
+START_LINK_TRIES = 4
 
 
 def _start_session(
@@ -1350,8 +1351,16 @@ def _start_session(
         stored["jira_key"] = jira_key
     meta.set(found["id"], stored)
     model.audit("start_session", found["id"], f"{title} in {path} prompt {control.digest(prompt)}", "started")
-    # The transcript is not linked yet, so describe the start directory from disk and take the
-    # permission mode from what the session was started with.
+    # Link the session to its transcript now, so that guard decisions made in it can be logged
+    # under its ID from the first command on. The transcript appears with the session's first
+    # turn, hence a few tries.
+    for _ in range(START_LINK_TRIES):
+        linked = _with_retry(lambda c: local_info(c, found["id"], LinkStore(), CursorStore()))
+        if (linked or {}).get("transcript"):
+            break
+        time.sleep(2)
+    # Describe the start directory from disk and take the permission mode from what the session
+    # was started with; the transcript says nothing useful this early.
     repo = git_info(path)
     start = {"cwd": path, "repo": None, "branch": None, "worktree": None, "repos": []}
     if repo:

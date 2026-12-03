@@ -651,6 +651,19 @@ def test_start_session_starts_in_an_allowed_directory(actions, starting, tmp_pat
     assert json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])["result"] == "started"
 
 
+def test_start_session_links_the_transcript_so_guard_lines_carry_the_sid(actions, starting, monkeypatch):
+    tries = []
+
+    def linking(c, sid, links, cursors, created_at=""):
+        tries.append(sid)
+        return {"transcript": "/p/x/local-1.jsonl"} if len(tries) == 2 else {"transcript": None}
+
+    monkeypatch.setattr(server, "local_info", linking)
+    out = tool("start_session", {"cwd": str(starting), "prompt": "x"})
+    assert out["sid"] == "session_01NEW"
+    assert tries == ["session_01NEW", "session_01NEW"]
+
+
 def test_start_session_describes_the_git_checkout_it_starts_in(actions, starting):
     (starting / ".git").mkdir()
     (starting / ".git" / "HEAD").write_text("ref: refs/heads/main\n")

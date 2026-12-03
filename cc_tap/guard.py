@@ -107,6 +107,8 @@ def _split(command: str) -> list[list[str]] | None:
 def _commands(argv: list[str], depth: int = 0) -> list[list[str]] | None:
     """The commands an argument list really runs: itself, or what a wrapper around it runs."""
     argv = list(argv)
+    if argv and argv[0] in ("for", "select", "case"):
+        return []  # a loop or case header names words, not a command; its body follows separately
     while argv and (_ASSIGNMENT_RE.match(argv[0]) or argv[0] in KEYWORDS or argv[0] in WRAPPERS):
         argv.pop(0)
     if not argv:
@@ -390,9 +392,12 @@ def decide(command: str, config: dict) -> tuple[str | None, str, str]:
             if decision == wanted:
                 return decision, reason, rule
     allowed = [(rule, reason) for decision, rule, reason in verdicts if decision == ALLOW]
+    rules = "+".join(dict.fromkeys(rule for rule, _ in allowed))
     if allowed and all(decision in (ALLOW, HARMLESS) for decision, _, _ in verdicts):
-        return ALLOW, f"cc-tap: {allowed[0][1]}", "+".join(dict.fromkeys(rule for rule, _ in allowed))
-    return None, "", ""
+        return ALLOW, f"cc-tap: {allowed[0][1]}", rules
+    # Nothing to deny or ask about, but the line also runs commands the guard has no opinion on:
+    # no decision. The matched rules are still returned so the audit log shows the line was read.
+    return None, "", rules
 
 
 def _rule_path(path: Path) -> str:
@@ -452,12 +457,15 @@ def run(stdin_text: str, config: dict) -> str:
         return ""
     command = str((payload.get("tool_input") or {}).get("command") or "")
     decision, reason, rule = decide(command, config)
-    if decision is None:
+    if decision is None and not rule:
         return ""
     with contextlib.suppress(OSError, ValueError):  # a logging failure must not turn a block into an allow
         local_id = str(payload.get("session_id") or "")
         summary = f"local={local_id} {redact_text(command)}"
-        model.audit("guard", _api_session(local_id), summary, f"{decision}: {rule}")
+        outcome = f"{decision}: {rule}" if decision else f"no decision: {rule} beside other commands"
+        model.audit("guard", _api_session(local_id), summary, outcome)
+    if decision is None:
+        return ""
     output = {
         "hookEventName": "PreToolUse",
         "permissionDecision": decision,

@@ -68,6 +68,9 @@ def test_production_deploys_and_merges_are_denied(command):
         # snapshot tags
         "git tag snapshot/main_20261203-2/2.2.0 abc123 && git push origin snapshot/main_20261203-2/2.2.0",
         "git tag snapshot/main_20261203-2/2.2.0 abc123",
+        # loops over harmless or allowed commands
+        "cd /w/x && git fetch origin && for n in 1 2; do glab api projects/1/jobs/$n; done",
+        "for mr in 22 23; do glab mr view $mr; sleep 2; done",
     ],
 )
 def test_routine_work_is_allowed_without_asking(command):
@@ -145,6 +148,9 @@ def test_ambiguous_triggers_and_other_writes_ask_the_user(command):
         "env GITLAB_HOST=x glab mr merge 45",
         "sudo /usr/local/bin/glab mr merge 45",
         "if true; then glab mr merge 45; fi",
+        "cd /w/x && git fetch origin && for n in 1 2; do glab api projects/1/jobs/$n; glab mr merge 45; done",
+        "cd /w/x && git fetch && glab api projects/1/pipelines && glab api -X POST projects/1/jobs/2/play",
+        "for id in 1 2; do glab api -X POST projects/1/jobs/$id/play; done",
     ],
 )
 def test_merges_and_pipeline_starts_are_denied_however_they_are_wrapped(command):
@@ -253,3 +259,15 @@ def test_settings_carry_allow_rules_for_deploys_tags_and_the_scratch_directory(t
     assert "Bash(git push origin snapshot/*)" in allow
     assert f"Edit(/{tmp_path.resolve()}/scratch/**)" in allow
     assert not any("prod_aoa_deploy" in rule for rule in allow)
+
+
+def test_line_read_but_left_undecided_still_leaves_an_audit_line(tmp_path, monkeypatch):
+    monkeypatch.setenv("CC_TAP_STATE_DIR", str(tmp_path))
+    command = "cd /w/x && glab api projects/1/pipelines | python3 summarise.py"
+    assert guard.run(hook_input(command), CONFIG) == ""
+    entry = json.loads((tmp_path / "audit.jsonl").read_text())
+    assert entry["result"] == "no decision: api-read beside other commands"
+    assert command in entry["summary"]
+    # A line with nothing the guard knows about is not logged at all.
+    guard.run(hook_input("pytest -q && ls"), CONFIG)
+    assert len((tmp_path / "audit.jsonl").read_text().splitlines()) == 1
