@@ -21,7 +21,7 @@ from mcp.server.fastmcp import FastMCP
 from cc_tap import control, model
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
-from cc_tap.local import LinkStore, link_many, local_info, read_local_info
+from cc_tap.local import LinkStore, git_info, link_many, local_info, read_local_info
 from cc_tap.redact import redact, redact_text
 from cc_tap.tail import CursorStore, extend_back, read_tail
 
@@ -1340,7 +1340,19 @@ def _start_session(
     stored = {"started_by": control.STARTED_BY, **({"jira_key": jira_key} if jira_key else {})}
     meta.set(found["id"], stored)
     model.audit("start_session", found["id"], f"{title} in {path} prompt {control.digest(prompt)}", "started")
-    out = model.build(found, {"cwd": path, "branch": None, "worktree": None}, stored)
+    # The transcript is not linked yet, so describe the start directory from disk and take the
+    # permission mode from what the session was started with.
+    repo = git_info(path)
+    start = {"cwd": path, "repo": None, "branch": None, "worktree": None, "repos": []}
+    if repo:
+        start.update(
+            repo=repo["path"],
+            branch=repo["branch"],
+            worktree=repo["path"] if repo["worktree"] else None,
+            repos=[{**repo, "edited": False}],
+        )
+    out = model.build(found, start, stored)
+    out["permission_mode"] = out["permission_mode"] or permission_mode
     return _dumps(out)
 
 

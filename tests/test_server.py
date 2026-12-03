@@ -637,10 +637,26 @@ def test_start_session_starts_in_an_allowed_directory(actions, starting, tmp_pat
     assert out["meta"]["jira_key"] == "PC-900"
     assert out["meta"]["started_by"] == "orchestrator"
     assert "local_session_id" not in out
+    assert out["permission_mode"] == "default"
+    assert out["repo"] is None
+
     command, cwd = actions.launched[0]
     assert cwd == str(starting.resolve())
     assert command[-1].startswith("[orchestrator] Work on git branch 'PC-900'")
     assert json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])["result"] == "started"
+
+
+def test_start_session_describes_the_git_checkout_it_starts_in(actions, starting):
+    (starting / ".git").mkdir()
+    (starting / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    out = tool("start_session", {"cwd": str(starting), "prompt": "x", "permission_mode": "plan"})
+    assert out["repo"] == str(starting.resolve())
+    assert out["branch"] == "main"
+    assert out["worktree"] is None
+    assert out["repos"] == [
+        {"path": str(starting.resolve()), "branch": "main", "worktree": False, "edited": False}
+    ]
+    assert out["permission_mode"] == "plan"
 
 
 def test_start_session_refuses_other_directories_and_modes(actions, starting, tmp_path):

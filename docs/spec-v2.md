@@ -193,6 +193,7 @@ Zasady:
 - `send_message` z `wait` wraca przy pierwszym oczekującym pytaniu o zgodę. Wynik decyzji Petera odczytuje się potem przez `wait_session`.
 - `start_session` uruchamia `claude --bg` z Remote Control. Sesja działająca w tle sama przenosi się do własnego worktree przed pierwszą edycją pliku, dlatego nie ma parametru `use_worktree`.
 - `branch` w `start_session` jest przekazywany sesji jako polecenie w prompcie, nie wymuszany technicznie.
+- Obiekt zwracany przez `start_session` opisuje katalog startowy: `repo` i `branch` są odczytane z dysku, a `permission_mode` to tryb, z którym sesję uruchomiono. Po powiązaniu z transkryptem pola pokazują to, co sesja faktycznie robi.
 - `permission_mode` przyjmuje `default`, `acceptEdits` i `plan`. Tryb `auto` jest dostępny dopiero po włączeniu w konfiguracji. Tryby pomijające zgody nie są oferowane.
 - `interrupt_session` zgłasza `interrupt_confirmed: true` tylko wtedy, gdy zdarzenia sesji pokazują przerwaną turę. Zadania sesji działające w tle nie są zatrzymywane.
 
@@ -333,17 +334,17 @@ Notatka z 2.12.2026 po przeprowadzeniu dwóch zgłoszeń od analizy do scalonego
 
 | # | Problem | Rozwiązanie | Sprawdzone |
 | --- | --- | --- | --- |
-| 1 | `send_message` do sesji bez procesu zwracało `sent`, a potem `running` | wiadomość liczy się po reakcji sesji; bez niej błąd `offline` | przez mostek dla sesji zarchiwizowanej; pierwsza wersja dawała fałszywe `offline` przy długiej odpowiedzi, poprawka ma tylko testy jednostkowe |
+| 1 | `send_message` do sesji bez procesu zwracało `sent`, a potem `running` | wiadomość liczy się po reakcji sesji; bez niej błąd `offline` | przez mostek: `offline` dla sesji zarchiwizowanej; `sent` z `picked_up: true` i brak fałszywego `offline` przy długiej odpowiedzi |
 | 2 | sesja zarchiwizowana lub bez procesu jako `idle` | osobne statusy `archived` i `offline`, pola `worker_alive` i `last_assistant_at` | testy jednostkowe |
 | 3 | `wait_session` zwracało `idle` w czasie zadania w tle | tura z zadaniami w tle nie jest skończona; status `running` | testy na kształcie prawdziwych zdarzeń z sesji PC-1001 |
 | 4 | mostek przerwał oczekiwanie po 140 s | limit `max_wait_s`; `message_id` chroni przed podwójnym dostarczeniem | przez mostek: `timeout_capped_to: 110`; `message_id` tylko w testach jednostkowych |
 | 5 | `jira_key` zniknął po wznowieniu sesji | klucz znaleziony wzorcem jest zapisywany | testy jednostkowe |
 | 6 | brak linków MR w obiekcie sesji | `meta.mr_urls` ze zdarzeń | przez mostek: link MR !199 w PC-1001; test na prawdziwym zdarzeniu `code_change_published` |
 | 7 | prośba zwykłym tekstem jako `waiting_permission`, status nie znikał po odpowiedzi | taka prośba to `waiting_question`; znika po odpowiedzi | testy na danych sesji "ambient" |
-| 8 | każda sesja z `infra` z tą samą gałęzią i bez worktree | `repo`, `branch`, `worktree` i `repos[]` z faktycznie używanych repozytoriów | przez mostek: `repos[]` poprawne; wybór repozytorium głównego dla PC-1001 był błędny, poprawka ma tylko testy jednostkowe |
+| 8 | każda sesja z `infra` z tą samą gałęzią i bez worktree | `repo`, `branch`, `worktree` i `repos[]` z faktycznie używanych repozytoriów | przez mostek: PC-1001 pokazuje worktree zadania i jego gałąź |
 | 9 | zamaskowany skrót commita i tag obrazu | hasło w tekście swobodnym tylko w linii ze słowem-wskazówką | test na treści raportu z PC-1001 |
 | 10 | tryb `bypassPermissions` widoczny tylko w surowych zdarzeniach | `permission_mode` w obiekcie sesji, flaga `bypass` na tablicy | przez mostek |
-| 11 | pusty `last_message_preview` dla sesji orkiestratora | zapasowy podgląd z ostatniej wiadomości sesji | przez mostek nadal pusty; poprawka (odczyt wstecz do ostatniej wiadomości) ma tylko testy jednostkowe |
+| 11 | pusty `last_message_preview` dla sesji orkiestratora | zapasowy podgląd z ostatniej wiadomości sesji | przez mostek: podgląd i `last_assistant_at` wypełnione dla PC-1001 |
 | 12 | orkiestrator odpytuje sesje pojedynczo | `wait_any` | przez mostek |
 
 ## Do zrobienia
