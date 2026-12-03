@@ -134,6 +134,7 @@ def test_build_combines_api_transcript_and_meta():
         "mr_url": "https://gitlab/x/-/merge_requests/1",
         "mr_urls": ["https://gitlab/x/-/merge_requests/1"],
         "started_by": None,
+        "scratch": None,
     }
 
 

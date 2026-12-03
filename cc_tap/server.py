@@ -21,6 +21,7 @@ from mcp.server.fastmcp import FastMCP
 from cc_tap import control, model
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
+from cc_tap.guard import scratch_root
 from cc_tap.local import LinkStore, git_info, link_many, local_info, read_local_info
 from cc_tap.redact import redact, redact_text
 from cc_tap.tail import CursorStore, extend_back, read_tail
@@ -1308,6 +1309,13 @@ def _start_session(
         title = f"{title} {uuid.uuid4().hex[:4]}"  # the new session is recognised by its title
     if branch:
         prompt = f"Work on git branch '{branch}' (create it if it does not exist).\n\n{prompt}"
+    # A place of its own for poll scripts and other temporary files, so they do not go to /tmp.
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip("-")[:40] or "session"
+    scratch = scratch_root() / f"{slug}-{uuid.uuid4().hex[:6]}"
+    scratch.mkdir(parents=True, exist_ok=True)
+    prompt = (
+        f"Scratch directory for temporary files and scripts (use it instead of /tmp): {scratch}\n\n{prompt}"
+    )
     command = control.start_command(config, prompt, title, permission_mode)
     started_at = time.time()
     try:
@@ -1337,7 +1345,9 @@ def _start_session(
             "session list, so cc-tap cannot reach it.",
             "It probably runs without Remote Control. Check 'claude agents' on the Mac.",
         )
-    stored = {"started_by": control.STARTED_BY, **({"jira_key": jira_key} if jira_key else {})}
+    stored = {"started_by": control.STARTED_BY, "scratch": str(scratch)}
+    if jira_key:
+        stored["jira_key"] = jira_key
     meta.set(found["id"], stored)
     model.audit("start_session", found["id"], f"{title} in {path} prompt {control.digest(prompt)}", "started")
     # The transcript is not linked yet, so describe the start directory from disk and take the

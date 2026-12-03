@@ -16,22 +16,60 @@ import re
 import shlex
 import shutil
 import sys
+from pathlib import Path
 
 from cc_tap import control, model
 from cc_tap.redact import redact_text
 from cc_tap.tail import state_path
 
-DENY, ASK = "deny", "ask"
+DENY, ASK, ALLOW = "deny", "ask", "allow"
+HARMLESS = "harmless"  # says nothing by itself, but does not stand in the way of an allow
 
-_SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||[;|\n]")
-_API_PLAY_RE = re.compile(r"jobs/[^/\s]+/play|trigger/pipeline")
-_API_MERGE_RE = re.compile(r"merge_requests/[^/\s]+/merge\b")
-_MUTATING_RE = re.compile(
-    r"(?:-x|--request|--method)[\s=]*(?:post|put|patch|delete)\b"
-    r"|\s(?:-d|--data\S*|-f|--field|--raw-field|--form|--input|--json)\b"
+SEPARATORS = {"&&", "||", ";", ";;", "|", "|&", "&", "(", ")"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+WRAPPERS = {"env", "command", "sudo", "nohup", "time", "exec", "builtin", "nice"}
+KEYWORDS = {"while", "until", "do", "done", "if", "then", "else", "elif", "fi", "for", "{", "}", "!"}
+HARMLESS_PROGRAMS = {
+    "cd", "echo", "printf", "true", ":", "sleep", "head", "tail", "grep", "egrep", "cut", "sort", "uniq",
+    "wc", "jq", "tr", "test", "[", "date", "basename", "dirname", "pwd", "ls", "break", "continue",
+}  # fmt: skip
+HARMLESS_GIT = {"fetch", "log", "rev-parse", "status", "show", "diff", "ls-remote", "describe", "remote"}
+XARGS_VALUE_FLAGS = {"-I", "-n", "-P", "-L", "-d", "-s", "-E"}
+
+GLAB_CI_READ_ONLY = {"list", "status", "view", "get", "trace", "lint"}
+GLAB_CI_VALUE_FLAGS = {"-b", "--branch", "-p", "--pipeline-id", "-R", "--repo", "-g", "--group"}
+GLAB_MR_ALLOWED = {"create", "update", "view", "list", "diff", "note"}
+GLAB_API_VALUE_FLAGS = {"-X", "--method", "-H", "--header", "-R", "--repo", "--hostname"}
+GLAB_API_DATA_FLAGS = {"-f", "--raw-field", "-F", "--field", "--input"}
+CURL_DATA_FLAGS = {
+    "-d",
+    "--data",
+    "--data-raw",
+    "--data-binary",
+    "--data-urlencode",
+    "-F",
+    "--form",
+    "--json",
+    "-T",
+}
+
+_MR_MERGE_RE = re.compile(r"(?:^|/)merge_requests/[^/]+/merge$")
+_JOB_PLAY_RE = re.compile(r"(?:^|/)jobs/[^/]+/play$")
+_PIPELINE_RE = re.compile(r"(?:^|/)pipelines?$")
+_MR_TALK_RE = re.compile(r"^projects/[^/]+/merge_requests/[^/]+/(?:discussions|notes)(?:/.*)?$")
+_MUTATION_RE = re.compile(r"\bmutation\b", re.IGNORECASE)
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+NO_PRODUCTION = (
+    "only Peter deploys to production. This applies to this job only; other commands are not affected. "
+    "Do not look for another way to run it. Finish what else you can and report that production is ready "
+    "for Peter."
 )
-# glab ci flags that take a value, so the value is not mistaken for the job name.
-_GLAB_VALUE_FLAGS = {"-b", "--branch", "-p", "--pipeline-id", "-r", "--repo", "-g", "--group"}
+NO_MERGE = "merging is done by Peter. Report that the merge request is ready."
+NO_API_PLAY = (
+    "Blocked by cc-tap: starting a job or pipeline through the API hides which environment it deploys to. "
+    "Use 'glab ci trigger <job-name>' instead."
+)
 
 
 def _normalise(command: str) -> str:
@@ -39,93 +77,355 @@ def _normalise(command: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[\"'`\\]", "", command)).strip().lower()
 
 
-def _glab_ci_job(segment: str, action: str) -> str | None:
-    """The job named in `glab ci <action> …`, or None if none is given."""
+def _split(command: str) -> list[list[str]] | None:
+    """The simple commands of a shell line as argument lists, or None if it cannot be parsed.
+
+    Quoted text stays one argument, so words inside a message or a comment are never taken
+    for a command of their own. Redirections are dropped.
+    """
+    text = command.replace("\\\n", " ").replace("\n", " ; ")
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
     try:
-        words = shlex.split(segment)
+        tokens = list(lexer)
     except ValueError:
-        words = segment.split()
-    rest = words[words.index(action) + 1 :] if action in words else []
+        return None
+    segments: list[list[str]] = [[]]
     skip = False
-    for word in rest:
+    for token in tokens:
         if skip:
             skip = False
-        elif word in _GLAB_VALUE_FLAGS:
+        elif token in SEPARATORS:
+            segments.append([])
+        elif token and set(token) <= set("<>&|") and ("<" in token or ">" in token):
+            skip = True  # a redirection and its target
+        else:
+            segments[-1].append(token)
+    return [segment for segment in segments if segment]
+
+
+def _commands(argv: list[str], depth: int = 0) -> list[list[str]] | None:
+    """The commands an argument list really runs: itself, or what a wrapper around it runs."""
+    argv = list(argv)
+    while argv and (_ASSIGNMENT_RE.match(argv[0]) or argv[0] in KEYWORDS or argv[0] in WRAPPERS):
+        argv.pop(0)
+    if not argv:
+        return []
+    found: list[list[str]] = []
+    program = argv[0].rsplit("/", 1)[-1]
+    script = None
+    if program in SHELLS and "-c" in argv[1:-1]:
+        script = argv[argv.index("-c") + 1]
+    elif program == "eval":
+        script = " ".join(argv[1:])
+    if script is not None:
+        nested = _nested(script, depth)
+        return None if nested is None else found + nested
+    if program == "xargs":
+        rest = argv[1:]
+        while rest and rest[0].startswith("-"):
+            rest = rest[2:] if rest[0] in XARGS_VALUE_FLAGS else rest[1:]
+        nested = _commands(rest, depth + 1) if rest else []
+        return None if nested is None else found + nested
+    return [*found, argv]
+
+
+def _nested(script: str, depth: int) -> list[list[str]] | None:
+    if depth >= 4:
+        return None
+    out: list[list[str]] = []
+    # A command substitution in backticks runs a command of its own; the shell lexer does not
+    # know backticks, so they are taken out first and parsed separately.
+    for inner in re.findall(r"`([^`]*)`", script):
+        nested = _nested(inner, depth + 1)
+        if nested is None:
+            return None
+        out.extend(nested)
+    segments = _split(re.sub(r"`[^`]*`", " substituted ", script))
+    if segments is None:
+        return None
+    for segment in segments:
+        commands = _commands(segment, depth + 1)
+        if commands is None:
+            return None
+        out.extend(commands)
+    return out
+
+
+def _positionals(words: list[str], value_flags: set[str]) -> list[str]:
+    """Arguments that are neither flags nor the values of flags known to take one."""
+    out, skip = [], False
+    for word in words:
+        if skip:
+            skip = False
+        elif word in value_flags:
             skip = True
         elif not word.startswith("-"):
-            return word
-    return None
+            out.append(word)
+    return out
 
 
-def _decide_segment(segment: str, config: dict) -> tuple[str | None, str]:
-    allowed = {j.lower() for j in config["guard_allowed_jobs"]}
-    for job in config["guard_production_jobs"]:
-        if job.lower() in segment:
-            return DENY, (
-                f"Blocked by cc-tap: {job} is a production deploy, and only Peter deploys to production. "
-                "This applies to this job only; other commands are not affected. Do not look for another "
-                "way to run it. Finish what else you can and report that production is ready for Peter."
+def _glab_api(words: list[str]) -> tuple[str | None, str, str]:
+    """Verdict for the arguments after `glab api`."""
+    method, endpoint, data, values = "", "", False, []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        nxt = words[index + 1] if index + 1 < len(words) else ""
+        if word in ("-X", "--method"):
+            method, index = nxt.upper(), index + 1
+        elif word.startswith("--method="):
+            method = word.split("=", 1)[1].upper()
+        elif word.startswith("-X") and len(word) > 2:
+            method = word[2:].upper()
+        elif word in GLAB_API_DATA_FLAGS:
+            data, index = True, index + 1
+            values.append(nxt)
+        elif word.split("=", 1)[0] in GLAB_API_DATA_FLAGS:
+            data = True
+            values.append(word.split("=", 1)[1])
+        elif word in GLAB_API_VALUE_FLAGS:
+            index += 1
+        elif not word.startswith("-") and not endpoint:
+            endpoint = word
+        index += 1
+    method = method or ("POST" if data else "GET")
+    path = endpoint.lower().split("?", 1)[0].strip("/")
+    path = re.sub(r"^api/v4/", "", path)
+
+    if path == "graphql":
+        if any(_MUTATION_RE.search(value) for value in values):
+            return (
+                DENY,
+                "api-graphql-mutation",
+                "Blocked by cc-tap: GraphQL mutations are not run by sessions.",
             )
-    if _API_PLAY_RE.search(segment):
-        return DENY, (
-            "Blocked by cc-tap: starting a job or pipeline through the API hides which environment it "
-            f"deploys to. Use 'glab ci trigger <job-name>' instead; allowed jobs: {sorted(allowed)}."
-        )
-    if re.search(r"\bglab mr merge\b", segment) or _API_MERGE_RE.search(segment):
-        return DENY, "Blocked by cc-tap: merging is done by Peter. Report that the merge request is ready."
-
-    match = re.search(r"\bglab ci (trigger|retry|play)\b", segment)
-    if match:
-        job = _glab_ci_job(segment, match.group(1))
-        if job and job in allowed:
-            return None, ""
-        if job is None or job.isdigit():
-            return ASK, (
-                f"cc-tap: 'glab ci {match.group(1)}' without a job name (or with a job number) does not show "
-                "which environment it deploys to. Check that it is not production before approving."
+        if not values or any(v.split("=", 1)[-1].startswith("@") or v == "-" for v in values):
+            return (
+                ASK,
+                "api-graphql-unseen",
+                "cc-tap: this GraphQL request is read from a file, so it cannot be checked.",
             )
+        return ALLOW, "api-graphql-query", "read-only GraphQL query"
+    if _MR_MERGE_RE.search(path):
+        return DENY, "api-merge", f"Blocked by cc-tap: {NO_MERGE}"
+    if _JOB_PLAY_RE.search(path) or path.endswith("trigger/pipeline"):
         return (
-            ASK,
-            f"cc-tap: '{job}' is not one of the jobs sessions may run on their own ({sorted(allowed)}).",
+            DENY,
+            "api-play-job",
+            NO_API_PLAY,
         )
-
-    calls_gitlab_api = re.search(r"\bglab api\b", segment) or (
-        re.search(r"\b(curl|wget|http|https)\b", segment) and ("gitlab" in segment or "/api/v4/" in segment)
+    if _PIPELINE_RE.search(path) and method != "GET":
+        return (
+            DENY,
+            "api-create-pipeline",
+            (
+                "Blocked by cc-tap: creating a pipeline through the API is not done by sessions. Push the "
+                "branch or tag instead and let GitLab start it."
+            ),
+        )
+    if method == "GET" and not data:
+        return ALLOW, "api-read", "read through the GitLab API"
+    if method in ("POST", "PUT") and _MR_TALK_RE.match(path):
+        return ALLOW, "api-mr-discussion", "comment on a merge request"
+    return (
+        ASK,
+        "api-write",
+        "cc-tap: this changes something through the GitLab API. Check what it does before approving.",
     )
-    if calls_gitlab_api and _MUTATING_RE.search(f" {segment}"):
+
+
+def _glab(argv: list[str], config: dict) -> tuple[str | None, str, str]:
+    words = argv[1:]
+    subcommands = [w for w in words if not w.startswith("-")][:2]
+    area = subcommands[0] if subcommands else ""
+    action = subcommands[1] if len(subcommands) > 1 else ""
+    if area == "mr" and action == "merge":
+        return DENY, "mr-merge", f"Blocked by cc-tap: {NO_MERGE}"
+    if area == "api":
+        verdict = _glab_api(words[words.index("api") + 1 :])
+        if verdict[0] != DENY and ("--help" in words or "-h" in words):
+            return ALLOW, "help", "help text"
+        return verdict
+    if "--help" in words or "-h" in words:
+        return ALLOW, "help", "help text"
+    if area == "ci":
+        if action in GLAB_CI_READ_ONLY:
+            return ALLOW, "ci-read", "read-only pipeline command"
+        if action == "trigger":
+            allowed = {j.lower() for j in config["guard_allowed_jobs"]}
+            after = words[words.index("trigger") + 1 :]
+            jobs = _positionals(after, GLAB_CI_VALUE_FLAGS)
+            job = jobs[0] if jobs else ""
+            if job.lower() in allowed:
+                return ALLOW, "ci-trigger-allowed-job", f"deploy job {job} is one sessions may run"
+            if not job or job.isdigit():
+                return (
+                    ASK,
+                    "ci-trigger-unnamed",
+                    (
+                        "cc-tap: 'glab ci trigger' without a job name (or with a job number) does not show "
+                        "which environment it deploys to. Check that it is not production before approving."
+                    ),
+                )
+            return (
+                ASK,
+                "ci-trigger-other-job",
+                (f"cc-tap: '{job}' is not a job sessions may run on their own ({sorted(allowed)})."),
+            )
         return (
             ASK,
+            "ci-write",
+            f"cc-tap: 'glab ci {action}' changes pipelines or jobs. Check it before approving.",
+        )
+    if area == "mr":
+        if action in GLAB_MR_ALLOWED:
+            return ALLOW, "mr-work", "routine merge request command"
+        return (
+            ASK,
+            "mr-other",
+            f"cc-tap: 'glab mr {action}' is not routine merge request work. Check it before approving.",
+        )
+    return None, "", ""
+
+
+def _http(argv: list[str]) -> tuple[str | None, str, str]:
+    """Verdict for curl, wget or httpie calling a GitLab API."""
+    urls = [
+        w.lower().split("?", 1)[0].rstrip("/") for w in argv[1:] if "gitlab" in w.lower() or "/api/v4/" in w
+    ]
+    if not urls:
+        return None, "", ""
+    text = " " + " ".join(argv[1:]).lower()
+    mutating = bool(re.search(r"\s(?:-x|--request)[\s=]*(?:post|put|patch|delete)\b", text)) or any(
+        w.split("=", 1)[0] in CURL_DATA_FLAGS for w in argv[1:]
+    )
+    for url in urls:
+        if _MR_MERGE_RE.search(url):
+            return DENY, "http-merge", f"Blocked by cc-tap: {NO_MERGE}"
+        if (
+            _JOB_PLAY_RE.search(url)
+            or url.endswith("trigger/pipeline")
+            or (_PIPELINE_RE.search(url) and mutating)
+        ):
+            return (
+                DENY,
+                "http-play-job",
+                NO_API_PLAY,
+            )
+    if mutating:
+        return (
+            ASK,
+            "http-write",
             "cc-tap: this changes something through the GitLab API. Check what it does before approving.",
         )
-    return None, ""
+    return None, "", ""
 
 
-def decide(command: str, config: dict) -> tuple[str | None, str]:
-    """The decision for a shell command: (deny | ask | None, reason). The strictest part wins."""
+def _git(argv: list[str]) -> tuple[str | None, str, str]:
+    words = argv[1:]
+    names = [w for w in words if not w.startswith("-")]
+    action = names[0] if names else ""
+    flags = {w for w in words if w.startswith("-")}
+    if action == "tag":
+        targets = names[1:]
+        if targets and targets[0].startswith("snapshot/") and not flags & {"-d", "--delete", "-f", "--force"}:
+            return ALLOW, "git-snapshot-tag", "snapshot tag"
+        return (HARMLESS, "", "") if flags & {"-l", "--list"} or not targets else (None, "", "")
+    if action == "push":
+        refs = names[2:]
+        plain = refs and all(r.startswith("snapshot/") for r in refs)
+        if (
+            names[1:2] == ["origin"]
+            and plain
+            and not flags & {"-f", "--force", "-d", "--delete", "--mirror", "--all"}
+        ):
+            return ALLOW, "git-push-snapshot-tag", "push of a snapshot tag"
+        return None, "", ""
+    return (HARMLESS, "", "") if action in HARMLESS_GIT else (None, "", "")
+
+
+def _verdict(argv: list[str], config: dict) -> tuple[str | None, str, str]:
+    """(deny | ask | allow | harmless | None, matched rule, reason) for one simple command."""
+    program = argv[0].rsplit("/", 1)[-1]
+    if program == "glab":
+        return _glab(argv, config)
+    if program in ("curl", "wget", "http", "https"):
+        return _http(argv)
+    if program == "git":
+        return _git(argv)
+    if program in HARMLESS_PROGRAMS:
+        return HARMLESS, "", ""
+    return None, "", ""
+
+
+def decide(command: str, config: dict) -> tuple[str | None, str, str]:
+    """The decision for a shell line: (deny | ask | allow | None, reason, matched rule).
+
+    Every simple command in the line is judged, including those inside `sh -c`, `eval`,
+    `xargs`, subshells and command substitutions. A denial anywhere denies the line; failing
+    that, anything to ask about makes the line ask. The line is allowed outright only when
+    something in it is explicitly allowed and everything else is harmless; otherwise the hook
+    stays silent and Claude Code's own permission flow decides.
+    """
     text = _normalise(command)
-    # The whole command first: a production job name counts wherever it stands.
-    verdict = (
-        _decide_segment(text, config)
-        if any(j.lower() in text for j in config["guard_production_jobs"])
-        else None
-    )
-    if verdict and verdict[0] == DENY:
-        return verdict
-    results = [_decide_segment(segment.strip(), config) for segment in _SEGMENT_SPLIT_RE.split(text)]
+    # A production job name denies wherever it stands, even as a variable's value: the name
+    # reaching a shell at all is the risk, and a parser cannot follow where a variable goes.
+    for job in config["guard_production_jobs"]:
+        if job.lower() in text:
+            return (
+                DENY,
+                f"Blocked by cc-tap: {job} is a production deploy, and {NO_PRODUCTION}",
+                "production-job",
+            )
+
+    commands = _nested(command, 0)
+    if commands is None:
+        if re.search(r"\bglab\b|gitlab|/api/v4/", text):
+            return ASK, "cc-tap: this command line could not be parsed, so it cannot be checked.", "unparsed"
+        return None, "", ""
+    verdicts = [_verdict(argv, config) for argv in commands]
     for wanted in (DENY, ASK):
-        for decision, reason in results:
+        for decision, rule, reason in verdicts:
             if decision == wanted:
-                return decision, reason
-    return None, ""
+                return decision, reason, rule
+    allowed = [(rule, reason) for decision, rule, reason in verdicts if decision == ALLOW]
+    if allowed and all(decision in (ALLOW, HARMLESS) for decision, _, _ in verdicts):
+        return ALLOW, f"cc-tap: {allowed[0][1]}", "+".join(dict.fromkeys(rule for rule, _ in allowed))
+    return None, "", ""
+
+
+def _rule_path(path: Path) -> str:
+    """A path as Claude Code permission rules spell it: ~/… under home, //… otherwise."""
+    home = Path.home()
+    try:
+        return f"~/{path.resolve().relative_to(home.resolve())}"
+    except ValueError:
+        return f"/{path.resolve()}"
+
+
+def scratch_root() -> Path:
+    return state_path("scratch")
 
 
 def settings(config: dict, guard_command: str) -> dict:
-    """Settings for orchestrated sessions: this hook, plus deny rules as a second layer."""
+    """Settings for orchestrated sessions: this hook, allow rules for routine work, deny rules.
+
+    The allow rules matter in auto mode and for subagents, where a classifier refuses actions
+    no rule names. The deny rules repeat the hook's denials as a second layer.
+    """
     deny = [f"Bash(*{job}*)" for job in config["guard_production_jobs"]]
     deny += ["Bash(*jobs/*/play*)", "Bash(*trigger/pipeline*)", "Bash(glab mr merge *)"]
-    deny += ["Bash(*merge_requests/*/merge*)"]
+    deny += ["Bash(*merge_requests/*/merge)", "Bash(*merge_requests/*/merge *)"]
+    allow = [f"Bash(glab ci trigger {job} *)" for job in config["guard_allowed_jobs"]]
+    allow += ["Bash(git tag snapshot/*)", "Bash(git push origin snapshot/*)"]
+    scratch = _rule_path(scratch_root())
+    allow += [f"Edit({scratch}/**)", f"Read({scratch}/**)"]
     hook = {"type": "command", "command": guard_command, "timeout": 10}
-    return {"permissions": {"deny": deny}, "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]}}
+    return {
+        "permissions": {"allow": allow, "deny": deny},
+        "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]},
+    }
 
 
 def _api_session(local_id: str) -> str:
@@ -151,12 +451,13 @@ def run(stdin_text: str, config: dict) -> str:
     if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
         return ""
     command = str((payload.get("tool_input") or {}).get("command") or "")
-    decision, reason = decide(command, config)
+    decision, reason, rule = decide(command, config)
     if decision is None:
         return ""
     with contextlib.suppress(OSError, ValueError):  # a logging failure must not turn a block into an allow
         local_id = str(payload.get("session_id") or "")
-        model.audit("guard", _api_session(local_id), f"local={local_id} {redact_text(command)}", decision)
+        summary = f"local={local_id} {redact_text(command)}"
+        model.audit("guard", _api_session(local_id), summary, f"{decision}: {rule}")
     output = {
         "hookEventName": "PreToolUse",
         "permissionDecision": decision,

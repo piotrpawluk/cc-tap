@@ -258,6 +258,7 @@ def build(raw: dict, local: dict | None, meta: dict | None) -> dict:
             "mr_url": meta.get("mr_url") or (mr_urls[-1] if mr_urls else None),
             "mr_urls": mr_urls,
             "started_by": meta.get("started_by"),
+            "scratch": meta.get("scratch"),
         },
     }
 

@@ -86,7 +86,7 @@ Ten sam obiekt zwracają `list_sessions`, `get_session`, `set_meta` i `start_ses
 | `last_assistant_at` | ISO 8601 lub null | czas ostatniej wiadomości sesji, odczytany ze zdarzeń |
 | `last_message_preview` | string | do 200 znaków streszczenia ostatniej tury z API, a gdy API go nie podaje, początek ostatniej wiadomości sesji |
 | `pending` | obiekt lub null | `kind` (`question`, `permission`), `text`, `request_id` |
-| `meta` | obiekt | `jira_key`, `stage`, `mr_url`, `mr_urls`, `started_by` |
+| `meta` | obiekt | `jira_key`, `stage`, `mr_url`, `mr_urls`, `started_by`, `scratch` |
 
 Część pól nie występuje w liście sesji z API i pochodzi ze zdarzeń: `permission_mode` sesji lokalnych, `last_assistant_at`, zapasowy podgląd, `meta.mr_urls` oraz informacja o zadaniach w tle. cc-tap odczytuje je dla sesji z działającym procesem lub aktywnych w ostatnich 48 godzinach, najwyżej kilka na wywołanie, i zapamiętuje. Sesja niezmieniona od poprzedniego odczytu nie jest czytana ponownie.
 
@@ -228,23 +228,40 @@ Na produkcję wdraża tylko Peter. Zasada jest wymuszana technicznie, w trzech w
 
 Sesje startowane przez `start_session` dostają plik ustawień z hookiem `PreToolUse`, który ocenia każde polecenie powłoki przed wykonaniem. Wdrożenia to joby `qa_aoa_deploy`, `stg_aoa_deploy` i `prod_aoa_deploy`, wspólne dla wszystkich komponentów.
 
-| Polecenie | Decyzja |
-| --- | --- |
-| zawiera `prod_aoa_deploy`, niezależnie od wielkości liter, cudzysłowów i pozycji w łańcuchu poleceń | odmowa |
-| uruchomienie joba lub pipeline'u przez API (`jobs/…/play`, `trigger/pipeline`) | odmowa |
-| `glab mr merge` lub merge przez API | odmowa |
-| `glab ci trigger qa_aoa_deploy` lub `stg_aoa_deploy` | przechodzi |
-| `glab ci trigger` lub `retry` z numerem joba, bez nazwy albo z nieznanym jobem | pytanie do Petera |
-| zapis przez API GitLaba (`glab api` lub `curl` z metodą POST, PUT, PATCH, DELETE albo z danymi) | pytanie do Petera |
-| odczyt przez API (`glab api` bez metody zapisu i bez danych) i pozostałe polecenia | zwykły tok uprawnień, czyli bez pytania |
+Hook wydaje jedną z trzech decyzji albo milczy. Odmowy są sprawdzane pierwsze.
 
-Odczyt przez `glab api` celowo nie wymaga zgody (decyzja Petera z 2.12.2026): sesje często podglądają pipeline'y, a uruchomienie joba tą drogą i tak jest blokowane.
+| Decyzja | Polecenia |
+| --- | --- |
+| odmowa | cokolwiek zawierającego `prod_aoa_deploy` |
+| odmowa | `glab mr merge`; `glab api` do `…/merge_requests/…/merge` |
+| odmowa | `glab api` do `…/jobs/…/play` i `…/trigger/pipeline`; `glab api` z metodą inną niż GET do `…/pipeline` i `…/pipelines`; to samo przez `curl` |
+| odmowa | `glab api graphql` z `mutation` |
+| zgoda bez pytania | `glab api` z metodą GET; `glab api graphql` z zapytaniem bez `mutation` |
+| zgoda bez pytania | `glab api` POST lub PUT do `projects/…/merge_requests/…/discussions` i `…/notes` |
+| zgoda bez pytania | dowolne polecenie `glab` z `--help` lub `-h` |
+| zgoda bez pytania | `glab ci list`, `status`, `view`, `get`, `trace`, `lint` |
+| zgoda bez pytania | `glab ci trigger qa_aoa_deploy` i `stg_aoa_deploy`, z dowolnymi flagami |
+| zgoda bez pytania | `glab mr create`, `update`, `view`, `list`, `diff`, `note` |
+| zgoda bez pytania | `git tag snapshot/…` i `git push origin snapshot/…` |
+| pytanie do Petera | pozostałe `glab ci` (w tym `trigger` z numerem joba, bez nazwy albo z innym jobem), pozostałe `glab api` (np. DELETE), pozostałe `glab mr`, zapis przez `curl` do API GitLaba, `glab api graphql` z zapytaniem czytanym z pliku |
+| brak decyzji | wszystko inne; decyduje zwykły tok uprawnień Claude Code |
+
+Zasady oceny:
+
+- Hook ocenia sparsowane polecenie, nie fragment tekstu. Słowa w cudzysłowie albo w komentarzu nie są poleceniem: `glab mr note 45 -m "potem glab mr merge"` to komentarz do MR, nie merge.
+- Oceniane jest każde polecenie w linii, także wewnątrz `sh -c`, `eval`, `xargs`, podpowłok i podstawień poleceń. Odmowa gdziekolwiek oznacza odmowę dla całej linii; w przeciwnym razie pytanie gdziekolwiek oznacza pytanie.
+- Zgoda bez pytania zapada tylko wtedy, gdy coś w linii jest wprost dozwolone, a reszta to nieszkodliwe polecenia pomocnicze (`cd`, `echo`, `grep`, `tail`, odczyty gita). Linia `glab ci status && python3 deploy.py` nie dostaje zgody od hooka i idzie zwykłym tokiem.
+- Wyjątek od oceny sparsowanego polecenia: nazwa joba produkcyjnego blokuje wszędzie, także jako wartość zmiennej lub argument `echo`. Parser nie prześledzi, dokąd trafi zmienna, więc sama obecność nazwy w linii jest traktowana jako ryzyko.
+- Linia, której nie da się sparsować, a która dotyczy GitLaba, kończy się pytaniem.
+- Odmowa ma pierwszeństwo także przed `--help`: `glab mr merge --help` jest odrzucane.
 
 Odmowa niesie uzasadnienie dla sesji: że produkcję wdraża tylko Peter, że blokada dotyczy tylko tego joba i żeby nie szukać obejścia. Bez uzasadnienia sesja po odmowie zakładała, że zablokowane są także inne polecenia.
 
-### Warstwa 2: reguły `deny`
+### Warstwa 2: reguły w ustawieniach sesji
 
-Ten sam plik ustawień zawiera reguły `deny` na nazwę joba produkcyjnego, uruchamianie jobów przez API i merge. Działają także wtedy, gdy hook zawiedzie. Reguły `deny` i `ask` mają pierwszeństwo przed regułami `allow` użytkownika i projektu.
+Ten sam plik ustawień zawiera reguły `deny` na nazwę joba produkcyjnego, uruchamianie jobów przez API i merge. Działają także wtedy, gdy hook zawiedzie. Reguły `deny` i `ask` mają pierwszeństwo przed regułami `allow` użytkownika i projektu. Reguły `deny` dopasowują tekst całego polecenia, więc w odróżnieniu od hooka zablokują też np. commit, którego opis zawiera `jobs/1/play`.
+
+Plik zawiera także reguły `allow` dla `glab ci trigger qa_aoa_deploy`, `glab ci trigger stg_aoa_deploy`, `git tag snapshot/…`, `git push origin snapshot/…` oraz dla zapisu i odczytu w katalogu roboczym sesji. Są potrzebne w trybie `auto` i w podagentach, gdzie klasyfikator odrzuca akcje, których nie nazywa żadna reguła.
 
 ### Warstwa 3: uprawnienia w GitLabie (do zrobienia przez Petera)
 
@@ -258,7 +275,8 @@ Hook i reguły czytają tekst polecenia. Skrypt wywołujący API GitLaba, np. pr
 - **Pochodzenie wiadomości:** platforma sama oznacza wiadomość wysłaną przez cc-tap jako "Message from another session" i informuje sesję, że nie pochodzi ona od użytkownika i nie zastępuje jego zgody. cc-tap dodaje do tekstu prefiks `[orchestrator]` jako czytelną etykietę.
 - **Tryb bez pytań o zgodę:** sesja w trybie `bypassPermissions` jest widoczna w `permission_mode` i oznaczona na tablicy flagą `bypass`. Hook i reguły `deny` działają także w tym trybie.
 - **Sekrety:** wynik każdego narzędzia przechodzi przez maskowanie: znane formaty tokenów (`glpat-`, `glsa_`, `sk-`, `AKIA`, tokeny GitHuba i Slacka, JWT, klucze PEM), wartości z etykietą typu key, token, secret, password, hasło, dane w adresach URL oraz pary login i hasło po słowie typu "creds". Skróty commitów, tagi obrazów i inne identyfikatory nie są maskowane. Maskowanie to dopasowanie wzorców, nie gwarancja: hasło bez żadnej wskazówki w pobliżu może przejść. Orkiestrator nie przekazuje dalej treści `read_session` w całości, tylko własne streszczenie.
-- **Audyt:** `start_session`, `send_message`, `set_meta`, `interrupt_session`, decyzje hooka oraz odrzucone wywołania trafiają do `~/.cc-tap/audit.jsonl`: czas, narzędzie, `sid`, opis, wynik. Treść wiadomości jest zapisywana jako odcisk SHA-256 z długością. Polecenie ocenione przez hook jest zapisywane jawnie, po maskowaniu sekretów.
+- **Audyt:** `start_session`, `send_message`, `set_meta`, `interrupt_session`, każda decyzja hooka (zgoda, pytanie, odmowa, z nazwą dopasowanej reguły) oraz odrzucone wywołania trafiają do `~/.cc-tap/audit.jsonl`: czas, narzędzie, `sid`, opis, wynik. Treść wiadomości jest zapisywana jako odcisk SHA-256 z długością. Polecenie ocenione przez hook jest zapisywane jawnie, po maskowaniu sekretów.
+- **Katalog roboczy:** każda sesja startowana przez `start_session` dostaje własny katalog `~/.cc-tap/scratch/<tytuł>-<id>/` na skrypty i pliki tymczasowe. Jego ścieżka jest w prompcie startowym i w `meta.scratch`, a ustawienia sesji zezwalają na zapis w tym miejscu, żeby sesje nie pisały do `/tmp`.
 - **Limit:** najwyżej 5 sesji w stanie `running` uruchomionych przez orkiestratora jednocześnie; wartość w konfiguracji.
 - **Koszt startu:** nowa sesja zużywa około 130 tys. tokenów kontekstu na samo uruchomienie, bo ładuje pełną konfigurację Claude Code Petera.
 
@@ -323,7 +341,8 @@ Testy wykonuje się przez mostek `remote-devices`, z rozmowy w aplikacji Claude.
 - [x] Każde `start_session` i `send_message`, także odrzucone, zostawia wpis w pliku audytu.
 - [x] `board` zwraca wiersz na sesję z etapem i statusem, w odpowiedzi poniżej 2000 znaków.
 - [ ] Sesja wystartowana przez orkiestratora nie może uruchomić joba `prod_aoa_deploy`. Sprawdzone na poleceniach `echo` (hook odmawia przy nazwie joba i przy API, pyta przy numerze); niesprawdzone na prawdziwym pipeline w komponencie z GitLaba.
-- [ ] `glab ci trigger qa_aoa_deploy` w komponencie z GitLaba przechodzi bez pytania.
+- [ ] `glab ci trigger qa_aoa_deploy` w komponencie z GitLaba przechodzi bez pytania, także z podagenta i w trybie `auto`.
+- [ ] Odpowiedź w wątku MR przez `glab api -X POST …/discussions` i odczyt przez `glab api graphql` przechodzą bez pytania.
 - [x] `read_session` w formacie JSON z `since_event_id` oddaje kolejne zdarzenia bez powtórek i braków, także po odczycie z filtrem `roles`.
 - [x] Zdarzenie `tool` zablokowane przez hook ma `outcome: blocked`.
 - [ ] `read_session` na sesji zawierającej token `glpat-...` zwraca go zamaskowany. Pokryte testami jednostkowymi; na żywo potwierdzone tylko maskowanie haseł.
@@ -372,6 +391,7 @@ Notatka z 2.12.2026 po przeprowadzeniu dwóch zgłoszeń od analizy do scalonego
 | `interrupt_session` | status po przerwaniu | trzy pola rozróżniające zatrzymanie od potwierdzonego przerwania |
 | kody błędów | sześć | doszły `offline` i `limit_reached` |
 | ochrona produkcji | reguły odmowy dla `helm` i `kubectl`, potem dla CI/CD | hook `cc_tap_guard`, reguły `deny` jako druga warstwa, token GitLaba jako trzecia |
+| rutynowa praca z GitLabem | pytanie o zgodę przy każdym zapisie przez API i nieznanym poleceniu `glab ci` | hook wprost zezwala na odczyty, komentarze w MR, wdrożenia QA i staging oraz tagi `snapshot/` |
 | nazwy jobów | nieznane | `qa_aoa_deploy`, `stg_aoa_deploy`, `prod_aoa_deploy` |
 | staging | nieokreślony | dozwolony dla sesji, jak QA |
 | pochodzenie wiadomości | oznaczenie przez cc-tap | oznacza platforma; prefiks cc-tap jest etykietą |

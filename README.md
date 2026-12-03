@@ -98,11 +98,20 @@ that must hold in orchestrated sessions.
 
 ### Guard hook
 
-`cc_tap_guard` is a Claude Code `PreToolUse` hook for those sessions. Before each Bash call it
-denies production deploy jobs (`guard_production_jobs`), playing jobs or pipelines through the
-GitLab API, and merging; it asks the user before a `glab ci trigger`/`retry` that names no known
-job and before writes through the GitLab API; QA and staging jobs (`guard_allowed_jobs`) pass.
-Its decisions are written to the audit log. Generate the settings file with the hook wired in:
+`cc_tap_guard` is a Claude Code `PreToolUse` hook for those sessions. It parses each Bash command
+line and judges every command in it, including those inside `sh -c`, `eval`, `xargs` and subshells.
+
+- **Denied:** production deploy jobs (`guard_production_jobs`), merging, playing jobs or creating
+  pipelines through the GitLab API, GraphQL mutations.
+- **Allowed without a prompt:** reads through `glab api`, comments on merge requests, read-only
+  `glab ci` commands, `glab ci trigger` of the QA and staging jobs (`guard_allowed_jobs`), routine
+  `glab mr` commands, `--help`, and `snapshot/` tags.
+- **Asks the user:** other `glab ci`, `glab api` and `glab mr` commands and writes to the GitLab API
+  through `curl`.
+
+Every decision is written to the audit log with the rule that matched. Generate the settings file,
+which also carries allow and deny rules and gives sessions a scratch directory under
+`~/.cc-tap/scratch`:
 
 ```bash
 cc_tap_guard --print-settings > ~/.cc-tap/session-settings.json
