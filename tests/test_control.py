@@ -606,3 +606,10 @@ def test_find_background_id_matches_transcript_id_then_unique_title(monkeypatch)
     assert control.find_background_id(config, "unknown", "probe") == "e1e77810"
     assert control.find_background_id(config, "unknown", "twin") == ""  # two sessions share the title
     assert control.find_background_id(config, "unknown", "missing") == ""
+
+
+def test_slash_command_is_sent_without_the_sender_tag():
+    config = {"sender_tag": "[orchestrator]"}
+    assert control.tagged(config, "/compact keep the MR state") == "/compact keep the MR state"
+    assert control.tagged(config, "  /effort low") == "/effort low"
+    assert control.tagged(config, "deploy to QA") == "[orchestrator] deploy to QA"

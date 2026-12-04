@@ -77,6 +77,9 @@ def digest(text: str) -> str:
 
 def tagged(config: dict, text: str) -> str:
     tag = str(config.get("sender_tag") or "").strip()
+    if text.lstrip().startswith("/"):
+        # A slash command is only recognised at the very start of a message.
+        return text.lstrip()
     return f"{tag} {text}" if tag else text
 
 
