@@ -261,7 +261,7 @@ Przed krokiem 2 i po kroku 6 ten sam scenariusz: start sesji, jedno zadanie do M
 | 1 | model i wysiłek | dwa osobne parametry; domyślnie `opus` i `medium` (Peter, 4 grudnia) |
 | 2 | serwery MCP potrzebne sesjom roboczym | żadne; Jira i GitLab przez CLI. Na próbę, do korekty |
 | 3 | pamięć automatyczna w sesjach roboczych | wyłączona. Na próbę, do korekty |
-| 4 | lista i treść makr | lista z B4, spisana przez orkiestratora Petera z historii poleceń; `mr` wchodzi do `implement`, doszły `jira` i `status` |
+| 4 | lista i treść makr | lista z B4, spisana przez orkiestratora Petera z historii poleceń; tworzenie MR wchodzi do `implement`, doszły `jira` i `status` |
 | 7 | gdzie leży treść makr i zasad stałych | poza repozytorium, w `~/.cc-tap/` (repozytorium jest publiczne) |
 | 5 | usunięcie `wait_session` i `close_sessions` | tak |
 | 6 | zakres angielskiego | tylko wiadomości orkiestrator-sesja i raporty; artefakty w języku projektu |
