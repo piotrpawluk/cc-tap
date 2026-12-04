@@ -185,7 +185,7 @@ Po starcie cc-tap czyta zdarzenie `init` sesji, które podaje `model`, `effort` 
 | `promptSuggestionEnabled` | `false` | podpowiedzi czyta tylko człowiek |
 | `awaySummaryEnabled` | `false` | jak wyżej |
 | `env.CLAUDE_CODE_SUBAGENT_MODEL` | `haiku` | tańsze subagenty |
-| `claudeMdExcludes` | lista z `worker_memory_excludes` w konfiguracji (domyślnie pusta) | pliki pamięci (`CLAUDE.md`, reguły), których sesje robocze nie ładują; do potwierdzenia przez mostek, że działa z pliku `--settings` |
+| `claudeMdExcludes` | lista z `worker_memory_excludes` w konfiguracji (domyślnie pusta) | pliki pamięci (`CLAUDE.md`, reguły), których sesje robocze nie ładują; potwierdzone przez mostek 4 grudnia: z pięcioma wykluczeniami kontekst startowy spadł ze 110 do 81 tys. tokenów |
 | `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` | `worker_compact_window` z konfiguracji (domyślnie 200000) | niższy próg automatycznej kompakcji (A7) |
 | `hooks.Stop`, `hooks.Notification` | `cc_tap_guard` | sygnał końca tury (A8) |
 

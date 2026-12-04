@@ -1933,8 +1933,9 @@ his language.
 Limits that hold whatever you send: production deploys and merges are Peter's; cc-tap has
 no tool to approve a permission prompt.
 
-Context: `ctx` is a session's context in thousands of tokens, `cold` marks an idle session
-past the cache lifetime. handoff_session(sid, prompt, model, effort, note) closes a session
+Context: `ctx` is a session's context in thousands of tokens and `ctx_pct` its share of the
+window; worker sessions compact themselves at 200k, so their window reads 200k. `cold` marks
+an idle session past the cache lifetime. handoff_session(sid, prompt, model, effort, note) closes a session
 and starts a fresh one in the same directory: after a ticket is done and the next one is
 unrelated use note=false; to continue long work with a clean context keep note=true (the
 old session writes a handoff note first). It is also the only way to change model or effort.
