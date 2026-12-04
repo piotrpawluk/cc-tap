@@ -273,6 +273,8 @@ def build(raw: dict, local: dict | None, meta: dict | None) -> dict:
             "mr_urls": mr_urls,
             "started_by": meta.get("started_by"),
             "scratch": meta.get("scratch"),
+            # What the session was started with; absent for sessions cc-tap did not start.
+            **{k: meta[k] for k in ("model", "effort") if meta.get(k)},
         },
     }
 

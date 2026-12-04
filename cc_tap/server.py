@@ -18,7 +18,7 @@ from pathlib import Path
 import requests as req_lib
 from mcp.server.fastmcp import FastMCP
 
-from cc_tap import control, model, wire
+from cc_tap import control, model, wire, worker
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
 from cc_tap.guard import scratch_root
@@ -1095,7 +1095,36 @@ def _finish_turn(tool: str, full_id: str, result: dict) -> dict:
     return result
 
 
-def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool, message_id: str) -> str:
+RESPONSE_WITHOUT_REPORT_CHARS = 600
+
+
+def _present_turn(full_id: str, result: dict, detail: str = "") -> dict:
+    """Put the session's report line in front of its prose.
+
+    A reply that ends with a report line is returned as `report`; the full text is then
+    left out of shortened results unless `detail` is 'full', and read_session still has it.
+    A reply without one is cut, so that a talkative session cannot fill the reader's context.
+    """
+    report = control.parse_report(str(result.get("response") or ""))
+    if report:
+        result["report"] = report
+        if report.get("mr"):
+            store = model.MetaStore()
+            stored = store.get(full_id)
+            if not stored.get("mr_url"):
+                store.set(full_id, {**stored, "mr_url": report["mr"]})
+    if COMPACT and detail != "full" and isinstance(result.get("response"), str):
+        if report:
+            result.pop("response")
+        elif len(result["response"]) > RESPONSE_WITHOUT_REPORT_CHARS:
+            result["response"] = result["response"][:RESPONSE_WITHOUT_REPORT_CHARS]
+            result["response_cut"] = True
+    return result
+
+
+def _send_message(
+    sid: str, text: str, wait: bool, timeout_s: int, queue: bool, message_id: str, detail: str = ""
+) -> str:
     sid = _resolve_sid(sid, "")
     if not text.strip():
         raise ValueError("text is empty")
@@ -1162,7 +1191,8 @@ def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool, 
     if result.get("no_worker_activity"):
         raise _no_worker(full_id, message_id, pickup_s)
     _remember(full_id, {"unanswered_send_at": None})
-    return _dumps({"message_id": message_id, **_finish_turn("send_message", full_id, result), **capped})
+    turn = _present_turn(full_id, _finish_turn("send_message", full_id, result), detail)
+    return _dumps({"message_id": message_id, **turn, **capped})
 
 
 @mcp.tool()
@@ -1173,6 +1203,7 @@ async def send_message(
     timeout_s: int = 100,
     queue: bool = False,
     message_id: str = "",
+    detail: str = "",
 ) -> str:
     """Send a message to a session; with wait, return the result of the turn it starts.
 
@@ -1183,9 +1214,11 @@ async def send_message(
         timeout_s: How long to wait (default 100).
         queue: Send even if the session is in the middle of a turn (default false: busy error).
         message_id: A UUID of your own; sending the same one twice sends once.
+        detail: 'full' returns the whole reply; by default a reply ending with a report line
+            comes back as `report` only.
     """
     return await asyncio.to_thread(
-        _errors(_send_message, "send_message"), sid, text, wait, timeout_s, queue, message_id
+        _errors(_send_message, "send_message"), sid, text, wait, timeout_s, queue, message_id, detail
     )
 
 
@@ -1214,7 +1247,7 @@ def _wait_session(sid: str, timeout_s: int, through_permission: bool) -> str:
         # A quiet but attached session is simply between turns or in a long step.
         result.pop("no_worker_activity")
         result["note"] = "No events arrived while waiting; the session's process is attached."
-    return _dumps({**_finish_turn("wait_session", full_id, result), **capped})
+    return _dumps({**_present_turn(full_id, _finish_turn("wait_session", full_id, result)), **capped})
 
 
 @mcp.tool()
@@ -1353,7 +1386,7 @@ def _full_id(sid: str) -> str:
     return _with_retry(lambda c: c.get_session(resolved)).get("id", resolved)
 
 
-def _wait_any(sids: list[str], timeout_s: int, through_permission: bool) -> str:
+def _wait_any(sids: list[str], timeout_s: int, through_permission: bool, detail: str = "") -> str:
     if not sids:
         raise ValueError("sids is empty")
     wait_s, capped = _capped(timeout_s, control.load_config())
@@ -1371,20 +1404,24 @@ def _wait_any(sids: list[str], timeout_s: int, through_permission: bool) -> str:
     }
     if first is None:
         return _dumps({"sid": None, "timed_out": True, "others": others, **capped})
-    return _dumps({"sid": first, **_finish_turn("wait_any", first, result), "others": others, **capped})
+    turn = _present_turn(first, _finish_turn("wait_any", first, result), detail)
+    return _dumps({"sid": first, **turn, "others": others, **capped})
 
 
 @mcp.tool()
-async def wait_any(sids: list[str] | str, timeout_s: int = 100, through_permission: bool = False) -> str:
+async def wait_any(
+    sids: list[str] | str, timeout_s: int = 100, through_permission: bool = False, detail: str = ""
+) -> str:
     """Wait for the first of the given sessions to end its turn or start waiting for Peter.
 
     Args:
         sids: One or several handles, Jira keys or session IDs.
         timeout_s: How long to wait (default 100).
         through_permission: Keep waiting while a session waits for Peter's decision (default false).
+        detail: 'full' returns the whole reply instead of only its report line.
     """
     sids = [sids] if isinstance(sids, str) else sids
-    return await asyncio.to_thread(_errors(_wait_any), sids, timeout_s, through_permission)
+    return await asyncio.to_thread(_errors(_wait_any), sids, timeout_s, through_permission, detail)
 
 
 def _interrupt_session(sid: str) -> str:
@@ -1437,9 +1474,24 @@ START_LINK_TRIES = 4
 
 
 def _start_session(
-    cwd: str, prompt: str, title: str, jira_key: str, branch: str, permission_mode: str
+    cwd: str,
+    prompt: str,
+    title: str,
+    jira_key: str,
+    branch: str,
+    permission_mode: str,
+    model_name: str = "",
+    effort: str = "",
 ) -> str:
     config = control.load_config()
+    model_name = model_name or config["default_model"]
+    effort = effort or config["default_effort"]
+    if model_name not in config["models"] or effort not in config["efforts"]:
+        raise ToolError(
+            "invalid_argument",
+            f"model must be one of {config['models']} and effort one of {config['efforts']}",
+            "Leave them out for the defaults.",
+        )
     if not prompt.strip():
         raise ValueError("prompt is empty")
     if permission_mode not in control.permission_modes(config):
@@ -1484,7 +1536,11 @@ def _start_session(
     prompt = (
         f"Scratch directory for temporary files and scripts (use it instead of /tmp): {scratch}\n\n{prompt}"
     )
-    command = control.start_command(config, prompt, title, permission_mode)
+    worker_flags = None
+    if config.get("worker_setup"):
+        worker.ensure(config)
+        worker_flags = worker.start_flags(config, model_name, effort)
+    command = control.start_command(config, prompt, title, permission_mode, worker_flags)
     started_at = time.time()
     try:
         done = control.launch(command, path)
@@ -1514,6 +1570,8 @@ def _start_session(
             "It probably runs without Remote Control. Check 'claude agents' on the Mac.",
         )
     stored = {"started_by": control.STARTED_BY, "scratch": str(scratch)}
+    if worker_flags:
+        stored.update(model=model_name, effort=effort)
     bg_id = control.background_id(f"{done.stdout}\n{done.stderr}")
     if bg_id:
         stored["bg_id"] = bg_id  # what `claude stop` needs when the session is closed
@@ -1553,6 +1611,8 @@ async def start_session(
     jira_key: str = "",
     branch: str = "",
     permission_mode: str = "default",
+    model: str = "",
+    effort: str = "",
 ) -> str:
     """Start a background Claude Code session with Remote Control in an allowed directory.
 
@@ -1563,9 +1623,19 @@ async def start_session(
         jira_key: Issue key to record.
         branch: Git branch the session should work on.
         permission_mode: 'default', 'acceptEdits', 'plan', or 'auto' if enabled in the configuration.
+        model: haiku, sonnet, opus (default) or fable. Cannot be changed after the start.
+        effort: low, medium (default), high or xhigh. Cannot be changed after the start.
     """
     return await asyncio.to_thread(
-        _errors(_start_session, "start_session"), cwd, prompt, title, jira_key, branch, permission_mode
+        _errors(_start_session, "start_session"),
+        cwd,
+        prompt,
+        title,
+        jira_key,
+        branch,
+        permission_mode,
+        model,
+        effort,
     )
 
 
@@ -1594,8 +1664,22 @@ no tool to approve a permission prompt; start_session only works in allowed dire
 Ending work: close_session for idle, offline or error sessions (interrupt_session first if
 one is running). It returns the messages the session never read in dropped_messages.
 
-Slash commands (/compact <focus>, /clear, /model <name>, /effort <level>) are sent as they
-are, without the sender tag, when the text starts with '/'.
+Replies: a worker session ends its turn with a report line, returned as `report`
+{state, mr, branch, pipeline, qa, file, next, text}; state is done, partial, blocked,
+need_peter or failed. The prose is left out when there is a report (detail='full' or
+read_session to see it). Write to sessions in English; write to Peter in his language.
+
+Model and effort are chosen at start_session and cannot be changed later: haiku/low for
+reads, status checks and QA deploys; sonnet/medium for review fixes and small changes from
+a finished spec; opus/medium (default) for implementation; fable/high for specs, analysis
+and hard defects.
+
+Macros: a message starting with '/' is sent without the sender tag, so a worker's skill
+can be called by name, e.g. /cc-tap-worker:qa PC-1020. Built-in commands (/compact, /clear,
+/model, /effort) do not run when sent this way.
+
+Standing rules (merge, production, scratch files) are in every worker's instructions
+already; do not repeat them in messages.
 """
 
 DEBUG_TOOLS = ("list_sessions_raw", "get_session_events", "probe_events")
@@ -1625,10 +1709,24 @@ def main():
         default="stdio",
         help="MCP transport",
     )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=["setup"],
+        help="setup: write the worker set-up (settings, reply style, macros) and exit",
+    )
     args = parser.parse_args()
 
     global COMPACT
     config = control.load_config()
+    if args.command == "setup":
+        changed = worker.build(config)
+        print(f"worker set-up in {worker.worker_dir()}")
+        for name in changed:
+            print(f"  wrote {name}")
+        print(f"standing rules: {worker.rules_path()}")
+        print(f"macros: {worker.macros_dir()} ({len(worker._macros())} found)")
+        return
     COMPACT = bool(config.get("compact_results"))
     remove = getattr(mcp, "remove_tool", None)  # absent in older versions of the MCP library
     for name in hidden_tools(config) if remove else []:

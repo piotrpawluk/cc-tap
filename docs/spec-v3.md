@@ -48,8 +48,8 @@ Po stronie cc-tap:
 
 - wynik tury (`send_message` z `wait`, `wait_any`, `tick`) ma pole `report` z rozłożoną linią: `{state, mr, ..., text}`;
 - pole `response` z pełnym tekstem jest pomijane, gdy raport istnieje. Parametr `detail: "full"` je przywraca; `read_session` działa bez zmian;
-- gdy sesja nie podała raportu, wynik ma `report: null` i `response` ucięte do 600 znaków. Nie jest to błąd;
-- `meta.stage` i `meta.mr_url` są uzupełniane z raportu, jeśli orkiestrator nie ustawił ich sam.
+- gdy sesja nie podała raportu, wynik nie ma pola `report`, a `response` jest ucięte do 600 znaków i oznaczone `response_cut: true`. Nie jest to błąd;
+- `meta.mr_url` jest uzupełniane z raportu, jeśli orkiestrator nie ustawił go sam.
 
 Kontrakt wymusza styl odpowiedzi z części B. cc-tap nie zmusza sesji do poprawiania tury bez raportu: kosztowałoby to dodatkową turę.
 
@@ -110,27 +110,26 @@ Wskazówki dla orkiestratora, w narzędziu `guide`:
 | specyfikacja, analiza, trudne błędy | `fable` | `high` |
 
 - cc-tap dodaje do polecenia startu `--model` i `--effort`.
-- `tune_session(sid, model, effort)` zmienia jedno albo oba pokrętła działającej sesji, wysyłając `/model` i `/effort` przez Remote Control. Działa tylko dla sesji `idle`.
+- Model i wysiłek ustawia się tylko przy starcie. Polecenia `/model` i `/effort` wysłane przez API sesji nie wykonują się (sprawdzenie 3), więc zmiana w trakcie wymaga nowej sesji: `handoff_session` z A7.
 - Model subagentów ustawia `CLAUDE_CODE_SUBAGENT_MODEL` w ustawieniach sesji (domyślnie `haiku`).
 - Model i wysiłek są widoczne w obiekcie sesji i w audycie.
 
-Zmiana modelu w trakcie sesji unieważnia jej cache, więc opłaca się na granicy zadań, najlepiej razem z A7. Zmiana samego wysiłku jest tania.
+### A7. Cache i przekazanie pracy nowej sesji
 
-### A7. Cache, kompakcja i ponowne użycie sesji
-
-Po przerwie dłuższej niż czas życia cache (domyślnie 1 h na planie Petera, `cache_ttl_s` w konfiguracji) następna wiadomość czyta cały kontekst sesji od nowa.
+Po przerwie dłuższej niż czas życia cache (domyślnie 1 h na planie Petera, `cache_ttl_s` w konfiguracji) następna wiadomość czyta cały kontekst sesji od nowa. Wbudowane polecenia `/compact` i `/clear` nie wykonują się, gdy przychodzą przez API sesji (sprawdzenia 3 i 4), więc kontekstu działającej sesji nie da się zmniejszyć na żądanie. Zostają trzy środki:
 
 - Obiekt sesji dostaje `ctx` (zajęty kontekst w tys. tokenów) i `ctx_pct` (procent okna), oba z `external_metadata.context_usage` w API (`used_tokens`, `max_tokens`; okno bywa różne przy tym samym modelu), oraz `cold: true`, gdy od ostatniej aktywności minęło więcej niż `cache_ttl_s`.
 - `send_message` do sesji zimnej z `ctx` powyżej `cold_ctx_warn_k` (domyślnie 60) wysyła wiadomość i dodaje w wyniku `note` z kosztem. Nie odmawia.
-- `compact_session(sid, focus)` wysyła `/compact <focus>`. Przeznaczone na koniec zadania, gdy sesja jest jeszcze ciepła.
-- `reuse_session(sid, prompt, jira_key, model, effort)` wysyła `/clear`, ustawia model i wysiłek, czyści `stage` i `mr_url`, a potem wysyła nowe zadanie. Sesja zachowuje proces, katalog i uprawnienia. Tylko dla sesji `idle`.
-- `handoff_session(sid, prompt)` dla dużej, zimnej sesji: prosi ją o notatkę przekazania w pliku scratch, zamyka ją i startuje nową w tym samym katalogu z tą notatką. Kosztuje jedną zimną turę zamiast każdej następnej.
+- `handoff_session(sid, prompt, model, effort, note)` zastępuje sesję nową w tym samym katalogu: z `note: true` najpierw prosi starą o notatkę przekazania w pliku scratch (makro `handoff`), potem ją zamyka i startuje nową z tą notatką i nowym zadaniem. Z `note: false` pomija pierwszy krok, gdy kontekst dla następcy ma już orkiestrator. To jedyna droga do zmiany modelu lub wysiłku i do wyczyszczenia kontekstu.
+- Do decyzji: niższy próg automatycznej kompakcji w sesjach roboczych (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, np. 200 tys. tokenów zamiast okna 400 tys. lub 1 mln). Ogranicza koszt każdego zimnego odczytu, kosztem wcześniejszej utraty szczegółów w długich zadaniach.
 
-Reguła dla orkiestratora: po `done` kończącym zgłoszenie wybiera `reuse_session` (ten sam komponent, następne zgłoszenie) albo `close_session`. Sesji nie zostawia się bezczynnej z dużym kontekstem.
+Reguła dla orkiestratora: po `done` kończącym zgłoszenie wybiera `handoff_session` bez notatki (ten sam komponent, następne zgłoszenie) albo `close_session`. Sesji nie zostawia się bezczynnej z dużym kontekstem.
 
 ### A8. Hook `Stop` jako sygnał końca tury
 
-- Hook `Stop` (ten sam program `cc_tap_guard`) zapisuje do `~/.cc-tap/turns/<lokalne id>.json`: czas, `last_assistant_message` (po maskowaniu sekretów) i listę zadań w tle.
+Sprawdzone w sesji w tle (sprawdzenie 6): hook odpala się po każdej turze i dostaje `last_assistant_message` równe odpowiedzi, `session_id` równe identyfikatorowi transkryptu, `prompt_id` osobne dla każdej tury, `background_tasks` i `effort`.
+
+- Hook `Stop` (ten sam program `cc_tap_guard`) zapisuje do `~/.cc-tap/turns/<identyfikator transkryptu>.json`: czas, `prompt_id`, `last_assistant_message` (po maskowaniu sekretów) i listę zadań w tle.
 - Hook `Notification` z dopasowaniem `permission_prompt` zapisuje tam znacznik oczekiwania na zgodę.
 - `wait_any` i `tick` najpierw sprawdzają te pliki, a zdarzenia z API czytają tylko dla sesji bez hooka albo dla szczegółów (narzędzia, blokady).
 - Hook niczego nie blokuje i nie wypisuje nic do sesji. Jego błąd nie wpływa na sesję.
@@ -172,13 +171,13 @@ claude --bg --name T --remote-control T --permission-mode M \
   --strict-mcp-config --mcp-config ~/.cc-tap/worker/mcp.json -- "<prompt>"
 ```
 
-Po starcie cc-tap czyta zdarzenie `init` sesji, które podaje `model`, `effort`, `output_style` i `permissionMode`, i porównuje je z tym, o co prosił. Rozbieżność trafia do wyniku `start_session` jako `not_applied` i do audytu, więc źle przyjęta flaga nie zostaje niezauważona.
+Do zrobienia: po starcie cc-tap czyta zdarzenie `init` sesji, które podaje `model`, `effort` i `permissionMode`, i porównuje je z tym, o co prosił. Rozbieżność trafia do wyniku `start_session` jako `not_applied` i do audytu. Pole `output_style` niczego nie dowodzi: powtarza wpisaną nazwę także wtedy, gdy styl nie został zastosowany.
 
 ### B2. Ustawienia sesji
 
 | Klucz | Wartość | Po co |
 | --- | --- | --- |
-| `outputStyle` | `cc-tap-worker` | kontrakt odpowiedzi (B3) |
+| `outputStyle` | `cc-tap-worker:worker` | kontrakt odpowiedzi (B3); styl z wtyczki działa tylko pod nazwą z przedrostkiem wtyczki |
 | `autoMemoryEnabled` | `false` | pamięć trzyma orkiestrator i Jira |
 | `promptSuggestionEnabled` | `false` | podpowiedzi czyta tylko człowiek |
 | `awaySummaryEnabled` | `false` | jak wyżej |
@@ -217,36 +216,36 @@ Lista wynika z przeglądu poleceń, które orkiestrator wysłał sesjom od 2 do 
 
 Poza makrami zostają: przekazywanie decyzji Petera do działającej sesji (zwykła wiadomość; najczęstszy typ po promptach startowych), cykliczny przegląd logów produkcji, jednorazowe zadania operacyjne, pisma do innych zespołów, dzielenie i zamykanie MR.
 
-**Zasady stałe raz na sesję.** W dotychczasowych poleceniach te same zasady wracały w niemal każdej wiadomości: merge i produkcja tylko Peter, staging tylko na wyraźne polecenie, cudze worktree nietykalne, pliki tymczasowe w scratch, kiedy wolno zmieniać Jirę. v3 trzyma je w jednym pliku `~/.cc-tap/worker/rules.md`, który `cc_tap setup` dołącza do stylu odpowiedzi. Sesja czyta je raz na starcie, makra i wiadomości ich nie powtarzają, a zmiana zasady to edycja jednego pliku.
+**Zasady stałe raz na sesję.** W dotychczasowych poleceniach te same zasady wracały w niemal każdej wiadomości: merge i produkcja tylko Peter, staging tylko na wyraźne polecenie, cudze worktree nietykalne, pliki tymczasowe w scratch, kiedy wolno zmieniać Jirę. v3 trzyma je w jednym pliku `~/.cc-tap/rules.md`, który `cc_tap setup` dołącza do stylu odpowiedzi. Sesja czyta je raz na starcie, makra i wiadomości ich nie powtarzają, a zmiana zasady to edycja jednego pliku.
 
-**Treść makr i zasad nie trafia do repozytorium.** Repozytorium cc-tap jest publiczne, a procedury zawierają nazwy hostów, ścieżki projektów i nazwy kont testowych. Makra leżą w `~/.cc-tap/macros/<nazwa>/SKILL.md`, zasady w `~/.cc-tap/worker/rules.md`; `cc_tap setup` buduje z nich wtyczkę. Repozytorium zawiera tylko szablony bez danych firmy.
+**Treść makr i zasad nie trafia do repozytorium.** Repozytorium cc-tap jest publiczne, a procedury zawierają nazwy hostów, ścieżki projektów i nazwy kont testowych. Makra leżą w `~/.cc-tap/macros/` (plik `<nazwa>.md` albo `<nazwa>/SKILL.md`), zasady w `~/.cc-tap/rules.md`; `cc_tap setup` buduje z nich wtyczkę w `~/.cc-tap/worker/`. Makro wywołane wiadomością `/cc-tap-worker:<nazwa>` uruchamia model sesji przez narzędzie `Skill` (sprawdzenie 5), więc jest zwykłą turą z zadaniem. Repozytorium zawiera tylko szablony bez danych firmy.
 
 `tagged()` nie dodaje znacznika nadawcy przed wiadomością zaczynającą się od `/`, bo polecenie musi stać na początku (zrobione na gałęzi).
 
 ## Sprawdzenia przez mostek
 
-Stan na 4 grudnia, Claude Code 2.1.336. Od punktów otwartych zależy kształt A6, A7 i B4.
+Wykonane 4 grudnia na Claude Code 2.1.336.
 
-| Nr | Pytanie | Wynik | Jeśli nie |
+| Nr | Pytanie | Wynik | Skutek |
 | --- | --- | --- | --- |
-| 1 | czy `claude --bg` przyjmuje razem `--model`, `--effort`, `--plugin-dir`, `--strict-mcp-config` i `--remote-control` | tak; `--model` i `--effort` potwierdzone w zdarzeniu `init`, skutek `--plugin-dir` i `--strict-mcp-config` niepotwierdzony | brakujące ustawienia przechodzą do `settings.json` |
-| 2 | czy `outputStyle` z pliku `--settings` działa, a styl może pochodzić z wtyczki | otwarte; do sprawdzenia w polu `output_style` zdarzenia `init` | styl trafia do `~/.claude/output-styles/` |
-| 3 | czy wiadomość `/compact ...`, `/clear`, `/model ...`, `/effort ...` wysłana przez API sesji jest wykonywana jako polecenie | otwarte; ze znacznikiem nadawcy na początku nie działa, bez znacznika niesprawdzone | A6 `tune_session` i A7 ograniczają się do nowych sesji |
-| 4 | czy po `/clear` sesja zachowuje ten sam identyfikator w API | otwarte, zależy od 3 | `reuse_session` zwraca nowy uchwyt |
-| 5 | czy makro z wtyczki uruchamia się z wiadomości przez Remote Control | otwarte, zależy od 3 | makra stają się krótkimi hasłami rozwijanymi przez hook `UserPromptSubmit` |
-| 6 | czy hook `Stop` w sesji w tle dostaje `last_assistant_message` | otwarte; pole istnieje od wersji 2.1.47, brak próby w sesji w tle | A8 zapisuje tylko czas końca tury |
-| 7 | czy API sesji podaje rozmiar kontekstu | tak, w `external_metadata.context_usage`; `usage` jest puste dla sesji lokalnych | - |
+| 1 | czy `claude --bg` przyjmuje razem `--model`, `--effort`, `--plugin-dir`, `--strict-mcp-config` i `--remote-control` | tak; model i wysiłek widać w zdarzeniu `init`, wtyczka ładuje styl i makra | polecenie startu jak w B1; tytuł sesji ustawia `--name` |
+| 2 | czy `outputStyle` z pliku `--settings` działa, a styl może pochodzić z wtyczki | tak, pod nazwą `<wtyczka>:<styl>`; sama nazwa stylu jest przyjmowana bez błędu i nie działa | `outputStyle: cc-tap-worker:worker` |
+| 3 | czy `/compact`, `/clear`, `/model`, `/effort` wysłane przez API sesji wykonują się jako polecenia | nie; trafiają do modelu jako zwykły tekst i kosztują turę | bez `tune_session`, `compact_session` i `reuse_session`; A6 tylko przy starcie, A7 przez `handoff_session` |
+| 4 | czy po `/clear` sesja zachowuje ten sam identyfikator | nie dotyczy: `/clear` się nie wykonuje | jak wyżej |
+| 5 | czy makro z wtyczki uruchamia się z wiadomości przez Remote Control | tak; `/cc-tap-probe:ping abc` zwróciło oczekiwaną odpowiedź przez narzędzie `Skill` | B4 bez zmian |
+| 6 | czy hook `Stop` w sesji w tle dostaje `last_assistant_message` | tak, po każdej turze | A8 bez zmian |
+| 7 | czy API sesji podaje rozmiar kontekstu | tak, w `external_metadata.context_usage`; `usage` jest puste dla sesji lokalnych | `ctx` z API |
 
-Punkty 3-5 da się sprawdzić po zainstalowaniu gałęzi (wysyłka poleceń bez znacznika) albo z `main` po ustawieniu `"sender_tag": ""` w `~/.cc-tap/config.json`.
+Dodatkowo: krótki identyfikator sesji w tle to pierwsze 8 znaków identyfikatora transkryptu, a `claude stop` przyjmuje tylko krótki. `close_session` na `main` już z tego korzysta.
 
 ## Kolejność prac
 
-1. Dokończenie sprawdzeń 2-6.
+1. Sprawdzenia przez mostek. Zrobione.
 2. A5, A1, A4: kształt wyników i narzędzi. Zrobione na gałęzi, do sprawdzenia przez mostek.
-3. B1-B3 i A2: konfiguracja sesji i kontrakt odpowiedzi.
-4. A6: model i wysiłek.
+3. B1-B3 i A2: `cc_tap setup`, styl odpowiedzi, zasady stałe, raport `R:`. Zrobione na gałęzi, do sprawdzenia przez mostek.
+4. A6: `model` i `effort` w `start_session`. Zrobione na gałęzi; porównanie ze zdarzeniem `init` jeszcze nie.
 5. A8 i A3: hook `Stop` i `tick`.
-6. A7 i B4: kompakcja, ponowne użycie, makra.
+6. A7 i B4: `ctx`, `cold`, `handoff_session`, wgranie makr.
 7. Aktualizacja `spec-v2.md` do stanu po scaleniu i synchronizacja kopii w Claude Docs.
 
 Po każdym kroku test przez mostek na gałęzi.
@@ -264,5 +263,6 @@ Przed krokiem 2 i po kroku 6 ten sam scenariusz: start sesji, jedno zadanie do M
 | 3 | pamięć automatyczna w sesjach roboczych | wyłączona. Na próbę, do korekty |
 | 4 | lista i treść makr | lista z B4, spisana przez orkiestratora Petera z historii poleceń; tworzenie MR wchodzi do `implement`, doszły `jira` i `status` |
 | 7 | gdzie leży treść makr i zasad stałych | poza repozytorium, w `~/.cc-tap/` (repozytorium jest publiczne) |
+| 8 | niższy próg automatycznej kompakcji w sesjach roboczych | otwarte; patrz A7 |
 | 5 | usunięcie `wait_session` i `close_sessions` | tak |
 | 6 | zakres angielskiego | tylko wiadomości orkiestrator-sesja i raporty; artefakty w języku projektu |

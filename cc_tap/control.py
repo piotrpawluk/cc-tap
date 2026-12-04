@@ -38,6 +38,15 @@ DEFAULT_CONFIG = {
     "compact_results": True,
     # Offer the diagnostic tools too (list_sessions_raw, get_session_events, probe_events).
     "debug_tools": False,
+    # Start sessions with the generated worker set-up (settings, reply style, macros, MCP
+    # servers) from the worker directory; off, only session_settings_file is passed.
+    "worker_setup": True,
+    # The two knobs of start_session, and what they may be set to.
+    "models": ["haiku", "sonnet", "opus", "fable"],
+    "efforts": ["low", "medium", "high", "xhigh"],
+    "default_model": "opus",
+    "default_effort": "medium",
+    "subagent_model": "haiku",
 }
 # bypassPermissions and dontAsk are deliberately not offered.
 PERMISSION_MODES = ("default", "acceptEdits", "plan")
@@ -558,16 +567,50 @@ def current_turn(events: list[dict]) -> list[dict]:
     return events
 
 
-def start_command(config: dict, prompt: str, title: str, permission_mode: str) -> list[str]:
-    """The command that starts a background Claude Code session with Remote Control."""
+def start_command(
+    config: dict, prompt: str, title: str, permission_mode: str, worker_flags: list[str] | None = None
+) -> list[str]:
+    """The command that starts a background Claude Code session with Remote Control.
+
+    `worker_flags` are the flags of the generated worker set-up (model, effort, settings,
+    plugin, MCP servers); without them only the configured settings file is passed.
+    """
     command = [config["claude_bin"], "--bg", "--name", title]
     if config.get("start_with_remote_control"):
         command += ["--remote-control", title]
     command += ["--permission-mode", permission_mode]
     settings = os.path.expanduser(str(config.get("session_settings_file") or ""))
-    if settings:
+    if worker_flags:
+        command += worker_flags
+    elif settings:
         command += ["--settings", settings]
     return [*command, "--", tagged(config, prompt)]
+
+
+REPORT_STATES = ("done", "partial", "blocked", "need_peter", "failed")
+_REPORT_KEY_RE = re.compile(r"^([a-z_]{1,12})=(.+)$", re.DOTALL)
+
+
+def parse_report(text: str) -> dict | None:
+    """The report line a worker session ends its turn with, as {state, <keys>, text}.
+
+    The line is the last non-empty line of the reply: `R: STATE | key=value | ... | sentence`.
+    Returns None if the reply does not end with such a line or names an unknown state.
+    """
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if not lines or not lines[-1].startswith("R:"):
+        return None
+    parts = [part.strip() for part in lines[-1][2:].split(" | ")]
+    if not parts or parts[0] not in REPORT_STATES:
+        return None
+    report: dict = {"state": parts[0]}
+    for index, part in enumerate(parts[1:], start=1):
+        pair = _REPORT_KEY_RE.match(part)
+        if pair and pair.group(1) not in ("state", "text"):
+            report[pair.group(1)] = pair.group(2).strip()
+        elif index == len(parts) - 1:
+            report["text"] = part
+    return report
 
 
 def launch(command: list[str], cwd: str) -> subprocess.CompletedProcess:

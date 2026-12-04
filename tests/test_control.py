@@ -613,3 +613,37 @@ def test_slash_command_is_sent_without_the_sender_tag():
     assert control.tagged(config, "/compact keep the MR state") == "/compact keep the MR state"
     assert control.tagged(config, "  /effort low") == "/effort low"
     assert control.tagged(config, "deploy to QA") == "[orchestrator] deploy to QA"
+
+
+def test_parse_report_reads_state_keys_and_sentence():
+    text = "Work done.\n\nR: done | branch=PC-1-fix | pipeline=passed | All green."
+    assert control.parse_report(text) == {
+        "state": "done",
+        "branch": "PC-1-fix",
+        "pipeline": "passed",
+        "text": "All green.",
+    }
+    assert control.parse_report("R: blocked | glab is denied by the guard") == {
+        "state": "blocked",
+        "text": "glab is denied by the guard",
+    }
+    assert control.parse_report("R: done") == {"state": "done"}
+
+
+def test_parse_report_needs_the_last_line_and_a_known_state():
+    assert control.parse_report("R: done | ok\nand then more prose") is None
+    assert control.parse_report("R: finished | ok") is None
+    assert control.parse_report("no report here") is None
+    assert control.parse_report("") is None
+
+
+def test_parse_report_keeps_urls_with_equals_signs_whole():
+    report = control.parse_report("R: done | mr=https://g/x?a=b | file=~/s/out.md | See file.")
+    assert report["mr"] == "https://g/x?a=b" and report["file"] == "~/s/out.md"
+
+
+def test_start_command_with_worker_flags_replaces_the_settings_file():
+    config = {**control.DEFAULT_CONFIG, "session_settings_file": "/etc/deny.json"}
+    command = control.start_command(config, "go", "T", "default", ["--model", "opus"])
+    assert "/etc/deny.json" not in command
+    assert command[-4:] == ["--model", "opus", "--", "[orchestrator] go"]

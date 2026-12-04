@@ -1202,7 +1202,7 @@ def test_close_session_takes_a_list(closing):
 
 def test_wait_any_takes_a_single_id(actions, monkeypatch):
     seen = []
-    monkeypatch.setattr(server, "_wait_any", lambda sids, t, p: seen.append(sids) or "{}")
+    monkeypatch.setattr(server, "_wait_any", lambda sids, t, p, d: seen.append(sids) or "{}")
     tool("wait_any", {"sids": "01A"})
     assert seen == [["01A"]]
 
@@ -1231,3 +1231,54 @@ def test_tool_descriptions_stay_short():
 def test_guide_names_the_id_forms():
     out = text(call("guide", {}))
     assert "handle" in out and "Jira key" in out
+
+
+def test_start_session_passes_model_effort_and_the_worker_setup(actions, starting, tmp_path):
+    out = tool("start_session", {"cwd": str(starting), "prompt": "check", "model": "haiku", "effort": "low"})
+    command, _ = actions.launched[0]
+    assert command[command.index("--model") + 1] == "haiku"
+    assert command[command.index("--effort") + 1] == "low"
+    worker_dir = tmp_path / "worker"
+    assert command[command.index("--settings") + 1] == str(worker_dir / "settings.json")
+    assert command[command.index("--plugin-dir") + 1] == str(worker_dir / "plugin")
+    assert "--strict-mcp-config" in command
+    assert json.loads((worker_dir / "settings.json").read_text())["outputStyle"] == "cc-tap-worker:worker"
+    assert out["meta"]["model"] == "haiku" and out["meta"]["effort"] == "low"
+
+
+def test_start_session_defaults_to_opus_medium_and_rejects_unknown_values(actions, starting):
+    tool("start_session", {"cwd": str(starting), "prompt": "check"})
+    command, _ = actions.launched[0]
+    assert command[command.index("--model") + 1] == "opus"
+    assert command[command.index("--effort") + 1] == "medium"
+    error = tool("start_session", {"cwd": str(starting), "prompt": "check", "model": "gpt"})["error"]
+    assert error["code"] == "invalid_argument"
+    assert len(actions.launched) == 1
+
+
+def test_turn_result_carries_the_report_and_drops_the_prose_when_compact(compact, tmp_path):
+    reply = "Did the work.\nR: need_peter | mr=https://g/x/-/merge_requests/3 | next=merge | Tests pass."
+    full = server._present_turn("session_01A", {"status": "idle", "response": reply}, "full")
+    assert full["report"] == {
+        "state": "need_peter",
+        "mr": "https://g/x/-/merge_requests/3",
+        "next": "merge",
+        "text": "Tests pass.",
+    }
+    assert full["response"] == reply
+    short = server._present_turn("session_01A", {"status": "idle", "response": reply})
+    assert "response" not in short and short["report"]["state"] == "need_peter"
+    # The MR named in the report is remembered for the board.
+    assert (
+        json.loads((tmp_path / "meta.json").read_text())["01A"]["mr_url"] == "https://g/x/-/merge_requests/3"
+    )
+
+
+def test_reply_without_a_report_is_cut_when_compact(compact):
+    out = server._present_turn("session_01A", {"status": "idle", "response": "x" * 2000})
+    assert len(out["response"]) == 600 and out["response_cut"] is True and "report" not in out
+
+
+def test_full_results_keep_the_reply_as_it_is(v2):
+    out = server._present_turn("session_01A", {"status": "idle", "response": "x" * 2000})
+    assert len(out["response"]) == 2000
