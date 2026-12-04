@@ -591,19 +591,30 @@ def start_command(
 
 REPORT_STATES = ("done", "partial", "blocked", "need_peter", "failed")
 _REPORT_KEY_RE = re.compile(r"^([a-z_]{1,12})=(.+)$", re.DOTALL)
+_REPORT_IN_TEXT_RE = re.compile(
+    r"(?<!\S)(R: (?:done|partial|blocked|need_peter|failed)(?: \| .*|$))", re.DOTALL
+)
 
 
-def parse_report(text: str) -> dict | None:
+def parse_report(text: str, loose: bool = False) -> dict | None:
     """The report line a worker session ends its turn with, as {state, <keys>, text}.
 
     The line is the last non-empty line of the reply: `R: STATE | key=value | ... | sentence`;
     the sentence is whatever is not a key, in any position.
     Returns None if the reply does not end with such a line or names an unknown state.
+    `loose` also finds the line at the end of a text whose line breaks were removed.
     """
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
-    if not lines or not lines[-1].startswith("R:"):
+    if not lines:
         return None
-    parts = [part.strip() for part in lines[-1][2:].split(" | ")]
+    line = lines[-1]
+    if not line.startswith("R:"):
+        # A preview has its line breaks squeezed out, so the report line follows the prose.
+        found = _REPORT_IN_TEXT_RE.findall(line) if loose else []
+        if not found:
+            return None
+        line = found[-1]
+    parts = [part.strip() for part in line[2:].split(" | ")]
     if not parts or parts[0] not in REPORT_STATES:
         return None
     report: dict = {"state": parts[0]}

@@ -742,7 +742,10 @@ def get_session(sid: str, fields: list[str] | None = None) -> str:
             k: local.get(k) for k in ("transcript", "local_session_id", "transcript_modified_at", "linked_by")
         }
     if COMPACT:
-        report = control.parse_report(str(out.get("last_message_preview") or ""))
+        last_turn = turns.read(_local_id(full_id)).get("text") or ""
+        report = control.parse_report(last_turn) or control.parse_report(
+            str(out.get("last_message_preview") or ""), loose=True
+        )
         if report:  # the same shape a turn result has; the preview would only repeat it
             out["report"] = report
             out.pop("last_message_preview")
@@ -1429,7 +1432,7 @@ async def wait_any(
     return await asyncio.to_thread(_errors(_wait_any), sids, timeout_s, through_permission, detail)
 
 
-TICK_KEPT = 6
+TICK_KEPT = 20
 
 
 def _local_id(full_id: str) -> str:
@@ -1472,7 +1475,7 @@ def _tick(since: str) -> str:
         entry: dict = {"sid": sid, "jira": s["meta"]["jira_key"]}
         if status == "idle" and not baseline:
             reply = turn.get("text") or s["last_message_preview"] or ""
-            report = control.parse_report(reply)
+            report = control.parse_report(reply, loose=True)
             done.append({**entry, "report": report} if report else {**entry, "preview": reply[-300:]})
         elif status in ("waiting_permission", "waiting_question"):
             asked = (s["pending"] or {}).get("text") or (turn.get("waiting") or {}).get("text") or ""
@@ -1773,12 +1776,24 @@ stored), status, title (cut at 40 characters, marked with …), id, and when the
 pending (what the session waits for), mr, bypass (runs without permission prompts).
 list_sessions has the same plus repo, branch and last (time of the last activity); its
 `fields` argument picks columns, e.g. ["id","status","mr","model","effort","preview"].
-get_session gives everything about one session, including model, effort and context_usage.
+get_session gives everything about one session: model, meta.model and meta.effort (what it
+was started with; empty for sessions not started through cc-tap), context_usage, report.
 
-Daily loop: tick on every wake-up (what ended, what waits for Peter, what runs; pass
-nothing, it remembers where you were); board only for a full overview; send_message with
-wait=true to give work and get the turn's result; wait_any to wait for sessions working;
-read_session for what a session said (since_event_id for only the new part). Do not poll with list_sessions.
+Daily loop: tick on every wake-up; board only for a full overview; send_message with
+wait=true to give work and get the turn's result; wait_any to wait for sessions working
+(through_permission=true keeps waiting while one waits for Peter); read_session for what a
+session said (since_event_id for only the new part). Do not poll with list_sessions.
+
+tick remembers where you were: pass nothing. It returns done (turns that ended; only the
+latest turn of each session), waiting, errors, and running / cold only when those sets
+changed; only the cursor when nothing changed. cold = idle longer than the cache lifetime
+(1 h): the next message to that session re-reads its whole context at full price, so close
+it or hand its work to a new session unless the context is still needed. `since` takes one
+of the last 20 cursors.
+
+Waiting for Peter: a session in waiting_permission or waiting_question stays there until
+Peter answers in Claude Code. interrupt_session does not clear it and cc-tap cannot answer
+it: tell Peter which session and what it asks, then wait_any with through_permission=true.
 
 Turn results: status idle does not mean the request was carried out. Check tools_blocked
 and permission_denied; with empty tools_used read the response. After a blocked or denied

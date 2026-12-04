@@ -68,7 +68,7 @@ Kontrakt wymusza styl odpowiedzi z części B. cc-tap nie zmusza sesji do popraw
 - cc-tap pamięta ostatni kursor w `~/.cc-tap/tick.json`. `since` pozwala powtórzyć odczyt od wcześniejszego kursora.
 - Pierwsze wywołanie nie ma z czym porównać: zwraca `first: true` oraz tylko `waiting`, `errors`, `running` i `cold`. `running` i `cold` pojawiają się potem tylko wtedy, gdy ich skład się zmienił.
 - Treść `report` w `done` pochodzi z pliku zapisanego przez hook `Stop` (A8); gdy go nie ma, z podglądu ostatniej wiadomości. Sesja bez linii raportu dostaje `preview` (ostatnie 300 znaków).
-- cc-tap trzyma sześć ostatnich kursorów.
+- cc-tap trzyma 20 ostatnich kursorów. Gdy sesja skończyła kilka tur od wskazanego kursora, `done` podaje tylko ostatnią.
 - `board` zostaje do pełnego przeglądu na żądanie Petera.
 
 ### A4. Odchudzenie wyników

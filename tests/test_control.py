@@ -661,3 +661,14 @@ def test_not_applied_names_only_what_differs():
         "model": "claude-opus-5-5"
     }
     assert control.not_applied({}, "haiku", "low", "default") == {}
+
+
+def test_parse_report_loose_finds_the_line_in_a_squeezed_preview():
+    preview = "ready R: done | file=~/x.md | Scratch directory noted"
+    assert control.parse_report(preview) is None
+    assert control.parse_report(preview, loose=True) == {
+        "state": "done",
+        "file": "~/x.md",
+        "text": "Scratch directory noted",
+    }
+    assert control.parse_report("The R: value is done", loose=True) is None
