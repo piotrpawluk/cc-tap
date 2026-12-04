@@ -1217,7 +1217,8 @@ def _close_session(sid: str, reason: str) -> dict:
         if not bg_id:
             transcript = LinkStore().get(full_id)
             local_id = Path(transcript).stem if transcript and not transcript.startswith("none:") else ""
-            bg_id = control.find_background_id(config, local_id, str(raw.get("title") or ""))
+            # Failing the listing, the short ID is the start of the transcript's own ID.
+            bg_id = control.find_background_id(config, local_id, str(raw.get("title") or "")) or local_id[:8]
         process = control.stop_process(config, bg_id) if bg_id else "stop_failed: background ID unknown"
 
     archived_in_api, api_note = True, ""
