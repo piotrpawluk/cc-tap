@@ -28,8 +28,11 @@ Punkt wyjścia (pomiar na `main`): opisy 15 narzędzi mają ok. 14,7 tys. znakó
 Sesja robocza kończy każdą turę jedną linią raportu jako ostatnią linią odpowiedzi:
 
 ```
-R: <stan> | <klucz>=<wartość> | ... | <jedno zdanie>
+R: STAN | klucz=wartość | klucz=wartość | jedno zdanie
+R: done | mr=https://gitlab.example.com/g/p/-/merge_requests/12 | pipeline=passed | next=merge by Peter | Fix is on the branch, tests pass.
 ```
+
+Pola rozdziela ` | `. Pierwsze pole to stan, ostatnie to zdanie, a pola między nimi mają postać `klucz=wartość`.
 
 | Stan | Znaczenie |
 | --- | --- |
@@ -116,7 +119,7 @@ Zmiana modelu w trakcie sesji unieważnia jej cache, więc opłaca się na grani
 
 Po przerwie dłuższej niż czas życia cache (domyślnie 1 h na planie Petera, `cache_ttl_s` w konfiguracji) następna wiadomość czyta cały kontekst sesji od nowa.
 
-- Obiekt sesji dostaje `ctx` (rozmiar kontekstu w tys. tokenów, z `usage` w API) i `cold: true`, gdy od ostatniej aktywności minęło więcej niż `cache_ttl_s`.
+- Obiekt sesji dostaje `ctx` (zajęty kontekst w tys. tokenów) i `ctx_pct` (procent okna), oba z `external_metadata.context_usage` w API (`used_tokens`, `max_tokens`; okno bywa różne przy tym samym modelu), oraz `cold: true`, gdy od ostatniej aktywności minęło więcej niż `cache_ttl_s`.
 - `send_message` do sesji zimnej z `ctx` powyżej `cold_ctx_warn_k` (domyślnie 60) wysyła wiadomość i dodaje w wyniku `note` z kosztem. Nie odmawia.
 - `compact_session(sid, focus)` wysyła `/compact <focus>`. Przeznaczone na koniec zadania, gdy sesja jest jeszcze ciepła.
 - `reuse_session(sid, prompt, jira_key, model, effort)` wysyła `/clear`, ustawia model i wysiłek, czyści `stage` i `mr_url`, a potem wysyła nowe zadanie. Sesja zachowuje proces, katalog i uprawnienia. Tylko dla sesji `idle`.
@@ -130,6 +133,7 @@ Reguła dla orkiestratora: po `done` kończącym zgłoszenie wybiera `reuse_sess
 - Hook `Notification` z dopasowaniem `permission_prompt` zapisuje tam znacznik oczekiwania na zgodę.
 - `wait_any` i `tick` najpierw sprawdzają te pliki, a zdarzenia z API czytają tylko dla sesji bez hooka albo dla szczegółów (narzędzia, blokady).
 - Hook niczego nie blokuje i nie wypisuje nic do sesji. Jego błąd nie wpływa na sesję.
+- Tura zakończona wywołaniem narzędzia nie odpala hooka `Stop`, więc brak pliku nie znaczy, że tura trwa: po `stop_hook_grace_s` (domyślnie 20 s) bez nowych zdarzeń cc-tap sprawdza sesję w API.
 
 Efekt: koniec tury jest widoczny od razu, bez stronicowania zdarzeń; mniej zapytań do API.
 
@@ -167,6 +171,8 @@ claude --bg --name T --remote-control T --permission-mode M \
   --strict-mcp-config --mcp-config ~/.cc-tap/worker/mcp.json -- "<prompt>"
 ```
 
+Po starcie cc-tap czyta zdarzenie `init` sesji, które podaje `model`, `effort`, `output_style` i `permissionMode`, i porównuje je z tym, o co prosił. Rozbieżność trafia do wyniku `start_session` jako `not_applied` i do audytu, więc źle przyjęta flaga nie zostaje niezauważona.
+
 ### B2. Ustawienia sesji
 
 | Klucz | Wartość | Po co |
@@ -195,34 +201,46 @@ Plik stylu we wtyczce, z `keep-coding-instructions: true`. Treść, w skrócie:
 
 Standardowe procedury są umiejętnościami (skills) we wtyczce. Orkiestrator wysyła nazwę i argumenty, a pełna instrukcja ładuje się dopiero w sesji roboczej i nie zajmuje kontekstu orkiestratora.
 
-| Makro | Argumenty | Co robi |
-| --- | --- | --- |
-| `/cc-tap-worker:spec` | klucz Jiry | czyta zgłoszenie, pisze specyfikację do pliku scratch |
-| `/cc-tap-worker:implement` | klucz Jiry, ścieżka specyfikacji | gałąź, implementacja, testy |
-| `/cc-tap-worker:mr` | - | commit, push, MR, oczekiwanie na pipeline |
-| `/cc-tap-worker:qa` | - | wdrożenie na QA i test dymny |
-| `/cc-tap-worker:review-fix` | - | czyta komentarze w MR i poprawia |
-| `/cc-tap-worker:handoff` | - | notatka przekazania do pliku scratch |
+Lista wynika z przeglądu poleceń, które orkiestrator wysłał sesjom od 2 do 4 grudnia:
 
-Treść makr jest w repozytorium cc-tap (`cc_tap/worker/skills/`), więc zmienia się przez zwykły commit. `tagged()` nie dodaje znacznika nadawcy przed wiadomością zaczynającą się od `/`, bo polecenie musi stać na początku.
+| Makro | Argumenty | Co robi | Oparte na |
+| --- | --- | --- | --- |
+| `spec` | klucz Jiry; opcjonalnie `publish=mr` | analiza zgłoszenia, specyfikacja i plan w pliku scratch albo jako MR z samą dokumentacją | 6 poleceń |
+| `implement` | klucz Jiry; ścieżka specyfikacji albo decyzje Petera | gałąź we własnym worktree, zmiana, testy, MR, pipeline, pierwsze review Duo | 7 poleceń; MR był zawsze częścią implementacji |
+| `mr` | adres MR | odświeżenie istniejącego MR: konflikt z gałęzią główną, opis, ponowny pipeline | 1 polecenie |
+| `review-fix` | adresy MR | czyta wątki review, poprawia to, co należy do MR, odpowiada w każdym wątku | 7 poleceń |
+| `qa` | numery MR albo klucze Jiry; opcjonalnie `verify` | tag snapshot, build, `qa_aoa_deploy`, test na QA, komentarz w Jirze; `verify` powtarza testy bez wdrożenia | 13 poleceń |
+| `jira` | klucze i żądana zmiana | porządki w Jirze: statusy z komentarzem, sprint, zgłoszenia następcze | 4 polecenia |
+| `status` | zakres | przegląd tylko do odczytu, np. wersje komponentów na środowiskach; wynik jako tabela w pliku | 2 polecenia |
+| `handoff` | - | notatka przekazania do pliku scratch: stan zgłoszeń, MR, ostatni tag i obraz na QA, co przetestowano, decyzje Petera, obowiązujące zasady | brak przykładów; dotąd kontekst pisał orkiestrator w prompcie startowym |
 
-## Do sprawdzenia przez mostek, zanim powstanie reszta kodu
+Poza makrami zostają: przekazywanie decyzji Petera do działającej sesji (zwykła wiadomość; najczęstszy typ po promptach startowych), cykliczny przegląd logów produkcji, jednorazowe zadania operacyjne, pisma do innych zespołów, dzielenie i zamykanie MR.
 
-Od tych punktów zależy kształt implementacji. Każdy to jedno polecenie na Macu.
+**Zasady stałe raz na sesję.** W dotychczasowych poleceniach te same zasady wracały w niemal każdej wiadomości: merge i produkcja tylko Peter, staging tylko na wyraźne polecenie, cudze worktree nietykalne, pliki tymczasowe w scratch, kiedy wolno zmieniać Jirę. v3 trzyma je w jednym pliku `~/.cc-tap/worker/rules.md`, który `cc_tap setup` dołącza do stylu odpowiedzi. Sesja czyta je raz na starcie, makra i wiadomości ich nie powtarzają, a zmiana zasady to edycja jednego pliku.
 
-| Nr | Pytanie | Jeśli nie |
-| --- | --- | --- |
-| 1 | czy `claude --bg` przyjmuje razem `--model`, `--effort`, `--plugin-dir`, `--strict-mcp-config` i `--remote-control` | brakujące ustawienia przechodzą do `settings.json` |
-| 2 | czy `outputStyle` z pliku `--settings` działa, a styl może pochodzić z wtyczki | styl trafia do `~/.claude/output-styles/` |
-| 3 | czy wiadomość `/compact ...`, `/clear`, `/model ...`, `/effort ...` wysłana przez API sesji jest wykonywana jako polecenie | A6 `tune_session` i A7 ograniczają się do nowych sesji |
-| 4 | czy po `/clear` sesja zachowuje ten sam identyfikator w API | `reuse_session` zwraca nowy uchwyt |
-| 5 | czy makro z wtyczki uruchamia się z wiadomości przez Remote Control | makra stają się krótkimi hasłami rozwijanymi przez hook `UserPromptSubmit` |
-| 6 | czy hook `Stop` w sesji w tle dostaje `last_assistant_message` | A8 zapisuje tylko czas końca tury |
-| 7 | czy `usage` w API sesji podaje rozmiar kontekstu | `ctx` liczony z lokalnego transkryptu |
+**Treść makr i zasad nie trafia do repozytorium.** Repozytorium cc-tap jest publiczne, a procedury zawierają nazwy hostów, ścieżki projektów i nazwy kont testowych. Makra leżą w `~/.cc-tap/macros/<nazwa>/SKILL.md`, zasady w `~/.cc-tap/worker/rules.md`; `cc_tap setup` buduje z nich wtyczkę. Repozytorium zawiera tylko szablony bez danych firmy.
+
+`tagged()` nie dodaje znacznika nadawcy przed wiadomością zaczynającą się od `/`, bo polecenie musi stać na początku (zrobione na gałęzi).
+
+## Sprawdzenia przez mostek
+
+Stan na 4 grudnia, Claude Code 2.1.336. Od punktów otwartych zależy kształt A6, A7 i B4.
+
+| Nr | Pytanie | Wynik | Jeśli nie |
+| --- | --- | --- | --- |
+| 1 | czy `claude --bg` przyjmuje razem `--model`, `--effort`, `--plugin-dir`, `--strict-mcp-config` i `--remote-control` | tak; `--model` i `--effort` potwierdzone w zdarzeniu `init`, skutek `--plugin-dir` i `--strict-mcp-config` niepotwierdzony | brakujące ustawienia przechodzą do `settings.json` |
+| 2 | czy `outputStyle` z pliku `--settings` działa, a styl może pochodzić z wtyczki | otwarte; do sprawdzenia w polu `output_style` zdarzenia `init` | styl trafia do `~/.claude/output-styles/` |
+| 3 | czy wiadomość `/compact ...`, `/clear`, `/model ...`, `/effort ...` wysłana przez API sesji jest wykonywana jako polecenie | otwarte; ze znacznikiem nadawcy na początku nie działa, bez znacznika niesprawdzone | A6 `tune_session` i A7 ograniczają się do nowych sesji |
+| 4 | czy po `/clear` sesja zachowuje ten sam identyfikator w API | otwarte, zależy od 3 | `reuse_session` zwraca nowy uchwyt |
+| 5 | czy makro z wtyczki uruchamia się z wiadomości przez Remote Control | otwarte, zależy od 3 | makra stają się krótkimi hasłami rozwijanymi przez hook `UserPromptSubmit` |
+| 6 | czy hook `Stop` w sesji w tle dostaje `last_assistant_message` | otwarte; pole istnieje od wersji 2.1.47, brak próby w sesji w tle | A8 zapisuje tylko czas końca tury |
+| 7 | czy API sesji podaje rozmiar kontekstu | tak, w `external_metadata.context_usage`; `usage` jest puste dla sesji lokalnych | - |
+
+Punkty 3-5 da się sprawdzić po zainstalowaniu gałęzi (wysyłka poleceń bez znacznika) albo z `main` po ustawieniu `"sender_tag": ""` w `~/.cc-tap/config.json`.
 
 ## Kolejność prac
 
-1. Sprawdzenie siedmiu punktów powyżej.
+1. Dokończenie sprawdzeń 2-6.
 2. A5, A1, A4: kształt wyników i narzędzi (same testy jednostkowe).
 3. B1-B3 i A2: konfiguracja sesji i kontrakt odpowiedzi.
 4. A6: model i wysiłek.
@@ -243,6 +261,7 @@ Przed krokiem 2 i po kroku 6 ten sam scenariusz: start sesji, jedno zadanie do M
 | 1 | model i wysiłek | dwa osobne parametry; domyślnie `opus` i `medium` (Peter, 4 grudnia) |
 | 2 | serwery MCP potrzebne sesjom roboczym | żadne; Jira i GitLab przez CLI. Na próbę, do korekty |
 | 3 | pamięć automatyczna w sesjach roboczych | wyłączona. Na próbę, do korekty |
-| 4 | lista i treść makr | lista z B4; treść spisze orkiestrator Petera na podstawie tego, co dziś zleca sesjom |
+| 4 | lista i treść makr | lista z B4, spisana przez orkiestratora Petera z historii poleceń; `mr` wchodzi do `implement`, doszły `jira` i `status` |
+| 7 | gdzie leży treść makr i zasad stałych | poza repozytorium, w `~/.cc-tap/` (repozytorium jest publiczne) |
 | 5 | usunięcie `wait_session` i `close_sessions` | tak |
 | 6 | zakres angielskiego | tylko wiadomości orkiestrator-sesja i raporty; artefakty w języku projektu |
