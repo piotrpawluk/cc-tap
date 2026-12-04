@@ -127,3 +127,19 @@ def test_tick_reads_the_reply_the_stop_hook_left(monkeypatch):
     result = asyncio.run(server.mcp.call_tool("tick", {}))
     content = result[0] if isinstance(result, tuple) else result
     assert json.loads(content[0].text)["done"][0]["report"] == {"state": "failed", "text": "No."}
+
+
+def test_tick_reports_the_last_turn_of_a_session_closed_meanwhile(monkeypatch):
+    clock = {"now": server.model.epoch("2026-12-04T10:05:00Z")}
+    monkeypatch.setattr(server.time, "time", lambda: clock["now"])
+    tick(monkeypatch, [session("session_a", "running")])
+    clock["now"] += 120
+    a = session("session_a", "archived", at="2026-12-04T10:06:00Z", preview="x R: done | Answered.")
+    b = session("session_b", "archived", at="2026-12-04T10:06:30Z", preview="R: done | Started and closed.")
+    old = session("session_c", "archived", at="2026-12-04T09:00:00Z", preview="R: done | Long ago.")
+    out = tick(monkeypatch, [a, b, old])
+    assert [(d["sid"], d["closed"], d["report"]["text"]) for d in out["done"]] == [
+        ("session_a", True, "Answered."),
+        ("session_b", True, "Started and closed."),
+    ]
+    assert "done" not in tick(monkeypatch, [a, b, old])

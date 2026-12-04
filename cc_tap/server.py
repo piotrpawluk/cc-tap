@@ -1466,7 +1466,6 @@ def _local_id(full_id: str) -> str:
 
 def _tick(since: str) -> str:
     sessions, _ = _session_objects("local", "")
-    sessions = [s for s in sessions if s["status"] != "archived"]
     path = state_path("tick.json")
     try:
         store = json.loads(path.read_text())
@@ -1478,17 +1477,30 @@ def _tick(since: str) -> str:
         raise ToolError("not_found", f"Cursor {since} is not kept any more.", "Call tick without since.")
     before = snaps.get(since or last)
     baseline = before is None
+    times = store.get("times") if isinstance(store.get("times"), dict) else {}
+    since_at = float(times.get(since or last) or 0)
 
     handle = wire.HandleStore().handle if COMPACT else (lambda sid: sid)
     snap: dict = {}
     done, waiting, errors = [], [], []
     for s in sessions:
         sid, status = s["sid"], s["status"]
+        closed = status == "archived"
+        if closed and (baseline or model.epoch(s["last_activity_at"] or "") <= since_at):
+            continue  # closed before the last tick: nothing new can come from it
         turn = turns.read(_local_id(sid))
         marker = turn.get("prompt_id") or turn.get("at") or s["last_assistant_at"] or ""
         cold = bool(s.get("cold"))
-        snap[sid] = [status, marker, cold]
         was = (before or {}).get(sid)
+        if closed:
+            # Closed since the last tick: its last turn is reported once, if it was not seen.
+            if marker and (was is None or was[1] != marker):
+                reply = turn.get("text") or s["last_message_preview"] or ""
+                report = control.parse_report(reply, loose=True)
+                entry = {"sid": sid, "jira": s["meta"]["jira_key"], "closed": True}
+                done.append({**entry, "report": report} if report else {**entry, "preview": reply[-300:]})
+            continue
+        snap[sid] = [status, marker, cold]
         changed = was is None or was[:2] != [status, marker]
         if not (changed or (baseline and status != "idle")):
             continue
@@ -1503,7 +1515,7 @@ def _tick(since: str) -> str:
         elif status == "error":
             errors.append({**entry, "text": (s["last_message_preview"] or "")[:200]})
 
-    if not baseline and snap == before:
+    if not baseline and snap == before and not done:
         return _dumps({"cursor": since or last})
     number = int(store.get("n") or 0) + 1
     cursor = f"t{number}"
@@ -1511,7 +1523,9 @@ def _tick(since: str) -> str:
     for old in list(snaps)[:-TICK_KEPT]:
         del snaps[old]
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"n": number, "last": cursor, "snaps": snaps}))
+    times = {name: at for name, at in times.items() if name in snaps}
+    times[cursor] = time.time()
+    path.write_text(json.dumps({"n": number, "last": cursor, "snaps": snaps, "times": times}))
 
     def group(index: int, value) -> list[str]:
         return sorted(sid for sid, state in snap.items() if state[index] == value)
@@ -1881,11 +1895,11 @@ wait=true to give work and get the turn's result; wait_any to wait for sessions 
 session said (since_event_id for only the new part). Do not poll with list_sessions.
 
 tick remembers where you were: pass nothing. It returns done (turns that ended; only the
-latest turn of each session), waiting, errors, and running / cold only when those sets
-changed; only the cursor when nothing changed. cold = idle longer than the cache lifetime
-(1 h): the next message to that session re-reads its whole context at full price, so close
-it or hand its work to a new session unless the context is still needed. `since` takes one
-of the last 20 cursors.
+latest turn of each session; closed: true if the session was closed meanwhile), waiting,
+errors, and running / cold only when those sets changed; only the cursor when nothing
+changed. cold = idle longer than the cache lifetime (1 h): the next message to that session
+re-reads its whole context at full price, so close it or hand its work to a new session
+unless the context is still needed. `since` takes one of the last 20 cursors.
 
 Waiting for Peter: a session in waiting_permission or waiting_question stays there until
 Peter answers in Claude Code. interrupt_session does not clear it and cc-tap cannot answer

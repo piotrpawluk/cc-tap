@@ -37,6 +37,7 @@ SESSION_COLUMNS = {
     "mr": lambda s: (s.get("meta") or {}).get("mr_url"),
     "alive": lambda s: s.get("worker_alive"),
     "ctx": lambda s: s.get("ctx"),
+    "ctx_pct": lambda s: s.get("ctx_pct"),
     "cold": lambda s: s.get("cold"),
     "model": lambda s: (s.get("meta") or {}).get("model"),
     "effort": lambda s: (s.get("meta") or {}).get("effort"),

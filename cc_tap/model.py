@@ -176,6 +176,8 @@ def context_size(ext: dict) -> dict:
     usage = ext.get("context_usage")
     if not isinstance(usage, dict) or not isinstance(usage.get("used_tokens"), int):
         return {}
+    if usage["used_tokens"] <= 0:  # not measured yet, as in a session that has just started
+        return {}
     out = {"ctx": round(usage["used_tokens"] / 1000)}
     if isinstance(usage.get("max_tokens"), int) and usage["max_tokens"] > 0:
         out["ctx_pct"] = round(100 * usage["used_tokens"] / usage["max_tokens"])
