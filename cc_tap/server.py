@@ -593,17 +593,20 @@ def list_sessions(
 
 @mcp.tool()
 @_errors
-def board(cwd_prefix: str = "", updated_after: str = "") -> str:
+def board(cwd_prefix: str = "", updated_after: str = "", include_archived: bool = False) -> str:
     """Compact daily overview: one row per session, grouped by Jira key.
 
     Args:
         cwd_prefix: Keep only sessions whose working directory is this directory or below it.
         updated_after: ISO date or time; replaces the default 14-day window.
+        include_archived: Also show archived sessions, including those closed with close_session.
     """
     sessions, unlinked = _session_objects("local", updated_after)
     rows = []
     for s in sessions:
         if not _under(s["cwd"], cwd_prefix):
+            continue
+        if s["status"] == "archived" and not include_archived:
             continue
         row = {
             "jira_key": s["meta"]["jira_key"],
@@ -954,7 +957,7 @@ def _capped(timeout_s: int, config: dict) -> tuple[int, dict]:
 def _not_sendable(status: str) -> ToolError | None:
     if status == "archived":
         return ToolError(
-            "offline",
+            "archived",
             "The session is archived, so it cannot receive messages.",
             "Peter has to resume it on the Mac (claude --resume, or the session's own app); then send again.",
         )
@@ -1032,9 +1035,9 @@ def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool, 
     raw = _with_retry(lambda c: c.get_session(sid))
     full_id = raw.get("id", sid)
     stored = model.MetaStore().get(full_id)
-    status = model.status(raw, stored.get("observed"))
+    status = model.status(raw, stored.get("observed"), stored.get("closed"))
     refusal = _not_sendable(status)
-    if refusal and model.worker_alive(raw):
+    if refusal and status != "archived" and model.worker_alive(raw):
         refusal = None  # marked offline only by an earlier unanswered message: let this one try
     if refusal:
         raise refusal
@@ -1174,6 +1177,113 @@ async def wait_session(sid: str, timeout_s: int = 100, through_permission: bool 
             (default true). If false, return as soon as a request is waiting.
     """
     return await asyncio.to_thread(_errors(_wait_session), sid, timeout_s, through_permission)
+
+
+CLOSABLE = ("idle", "offline", "error")
+DROPPED_PREVIEW_CHARS = 100
+
+
+def _close_session(sid: str, reason: str) -> dict:
+    sid = _resolve_sid(sid, "")
+    raw = _with_retry(lambda c: c.get_session(sid))
+    full_id = raw.get("id", sid)
+    store = model.MetaStore()
+    stored = store.get(full_id)
+    status = model.status(raw, stored.get("observed"), stored.get("closed"))
+    if status == "archived":
+        return {"sid": full_id, "status": "archived", "already_closed": True, "dropped_messages": []}
+    if status not in CLOSABLE:
+        raise ToolError(
+            "busy",
+            f"The session is {status}; only idle, offline or failed sessions can be closed.",
+            "Wait for it, or call interrupt_session first.",
+        )
+    tail, info = _tail(full_id, n=1)
+    if not info["complete"]:
+        raise ToolError(
+            "timeout", f"Not closed: {_incomplete_note(info)}", "Call again with the same arguments."
+        )
+    config = control.load_config()
+    undelivered = control.undelivered_messages(tail, config)
+
+    process = "not_running"
+    if model.worker_alive(raw):
+        transcript = LinkStore().get(full_id)
+        local_id = Path(transcript).stem if transcript and not transcript.startswith("none:") else ""
+        process = control.stop_process(config, local_id) if local_id else "stop_failed: local session unknown"
+
+    archived_in_api, api_note = True, ""
+    try:
+        _with_retry(lambda c: c.archive_session(full_id))
+    except req_lib.HTTPError as e:
+        code = e.response.status_code if e.response is not None else "?"
+        archived_in_api, api_note = False, f"The session API refused to archive it (HTTP {code})."
+    except req_lib.RequestException as e:
+        archived_in_api, api_note = False, f"The session API could not be reached: {e}"
+
+    stored["closed"] = {"at": model._iso(time.time()), "reason": reason, "dropped": undelivered}
+    store.set(full_id, stored)
+    summary = f"{reason} | dropped={len(undelivered)} process={process} archived_in_api={archived_in_api}"
+    model.audit("close_session", full_id, summary, "closed")
+    out: dict = {
+        "sid": full_id,
+        "status": "archived",
+        "process": process,
+        "archived_in_api": archived_in_api,
+        "dropped_messages": [
+            {"message_id": m["message_id"], "text": m["text"][:DROPPED_PREVIEW_CHARS]} for m in undelivered
+        ],
+    }
+    notes = [api_note] if api_note else []
+    if not archived_in_api:
+        notes.append("cc-tap treats the session as closed; it may still show as open in the Claude apps.")
+    if undelivered:
+        notes.append(
+            "Dropped messages stay in the session's history and cannot be deleted there. They are blocked "
+            "from running if the session is resumed with cc-tap's hooks; a session resumed without them "
+            "may still run them."
+        )
+    if process.startswith("stop_failed"):
+        notes.append("Its process could not be stopped from here; it keeps running until stopped by hand.")
+    if notes:
+        out["note"] = " ".join(notes)
+    return out
+
+
+@mcp.tool()
+async def close_session(sid: str, reason: str = "") -> str:
+    """Close a session: stop its process, archive it and drop messages it never picked up.
+
+    Only an idle, offline or failed session can be closed; for a running or waiting one the
+    call returns error 'busy' (use interrupt_session first). The transcript, worktree and
+    branch are kept, and read_session keeps working. Messages the orchestrator sent that the
+    session never reacted to are returned in dropped_messages.
+
+    Args:
+        sid: The session ID (with or without 'session_' prefix).
+        reason: Why it is closed; written to the audit log.
+    """
+    return await asyncio.to_thread(
+        _errors(lambda s, r: _dumps(_close_session(s, r)), "close_session"), sid, reason
+    )
+
+
+@mcp.tool()
+async def close_sessions(sids: list[str], reason: str = "") -> str:
+    """Close several sessions; returns the result or the error for each.
+
+    Args:
+        sids: Session IDs to close.
+        reason: Why they are closed; written to the audit log.
+    """
+
+    def close_all() -> str:
+        if not sids:
+            raise ValueError("sids is empty")
+        one = _errors(lambda s, r: _dumps(_close_session(s, r)), "close_session")
+        return _dumps({"results": {sid: json.loads(one(sid, reason)) for sid in sids}})
+
+    return await asyncio.to_thread(_errors(close_all))
 
 
 def _full_id(sid: str) -> str:

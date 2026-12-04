@@ -247,3 +247,15 @@ def test_published_branch_picks_the_repository_reported_as_the_sessions_own():
     unchanged = model.build(raw(), local, {"observed": {"published_branch": "something-else"}})
     assert unchanged["repo"] == "/w/infra"
     assert local["repo"] == "/w/infra"
+
+
+def test_closed_mark_makes_a_session_archived_until_it_acts_again():
+    closed = {"at": "2026-12-04T08:00:00Z", "reason": "done", "dropped": []}
+    quiet = raw(connection_status="disconnected", updated_at="2026-12-03T02:49:09Z")
+    assert model.status(quiet, None, closed) == "archived"
+    out = model.build(quiet, None, {"closed": closed})
+    assert out["status"] == "archived"
+    assert out["worker_alive"] is False
+    resumed = raw(updated_at="2026-12-04T09:30:00Z")
+    assert model.status(resumed, None, closed) == "idle"
+    assert model.status(quiet, None, None) == "offline"

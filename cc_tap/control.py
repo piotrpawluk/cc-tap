@@ -569,6 +569,45 @@ def launch(command: list[str], cwd: str) -> subprocess.CompletedProcess:
     )
 
 
+def undelivered_messages(events: list[dict], config: dict) -> list[dict]:
+    """Orchestrator messages the session's process never reacted to, oldest first.
+
+    These are the typed messages carrying the sender tag that stand after the last event
+    produced by the process. Each is {message_id, text}: the full text as it was sent.
+    """
+    tag = str(config.get("sender_tag") or "").strip()
+    waiting: list[dict] = []
+    for event in events:
+        if from_worker(event):
+            waiting = []
+        elif is_typed_message(event):
+            content = (event.get("message") or {}).get("content", "")
+            if isinstance(content, list):
+                content = "\n".join(b.get("text", "") for b in content if isinstance(b, dict))
+            if tag and str(content).strip().startswith(tag):
+                waiting.append({"message_id": event.get("uuid"), "text": str(content).strip()})
+    return waiting
+
+
+def stop_process(config: dict, local_id: str) -> str:
+    """Stop a background session's process with `claude stop`; returns what happened."""
+    try:
+        done = subprocess.run(
+            [config["claude_bin"], "stop", local_id],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"stop_failed: {e}"
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "").strip().splitlines()
+        return f"stop_failed: {detail[-1][:200] if detail else 'exit ' + str(done.returncode)}"
+    return "stopped"
+
+
 def interrupt_evidence(events: list[dict]) -> bool:
     """Whether events that followed an interrupt request show a turn being cut short."""
     for event in events:

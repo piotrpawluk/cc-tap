@@ -1027,3 +1027,103 @@ def test_observing_a_session_reads_back_to_its_last_messages(v2, monkeypatch):
     monkeypatch.setattr(server, "_tail", tail)
     json.loads(text(call("get_session", {"sid": "01A"})))
     assert asked == {"n": 2, "wants_text": True, "skips_housekeeping": True}
+
+
+def model_iso(offset_s):
+    """An ISO time relative to now, for fixtures that must fall inside the default window."""
+    return server.model._iso(server.time.time() + offset_s)
+
+
+@pytest.fixture
+def closing(actions, monkeypatch):
+    actions.archived = []
+    actions.stopped = []
+    monkeypatch.setattr(actions, "archive_session", lambda sid: actions.archived.append(sid), raising=False)
+    # Last active before the close, as a real session would be.
+    monkeypatch.setitem(SESSIONS[1], "updated_at", model_iso(-3600))
+    monkeypatch.setattr(
+        server.control, "stop_process", lambda cfg, local: actions.stopped.append(local) or "stopped"
+    )
+    return actions
+
+
+def test_close_offline_session_drops_its_queued_message(closing, tmp_path):
+    closing.tail_events = [
+        {"uuid": "r0", "type": "result"},
+        {
+            "uuid": "m1",
+            "type": "user",
+            "message": {"content": "[orchestrator] tag and deploy feed-ui to QA " + "x" * 200},
+        },
+    ]
+    out = tool("close_session", {"sid": "01B", "reason": "night run finished"})
+    assert out["status"] == "archived"
+    assert out["process"] == "not_running"
+    assert out["archived_in_api"] is True
+    assert [m["message_id"] for m in out["dropped_messages"]] == ["m1"]
+    assert len(out["dropped_messages"][0]["text"]) == 100
+    assert closing.archived == ["session_01B"]
+    assert closing.stopped == []
+
+    entry = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])
+    assert (entry["tool"], entry["sid"], entry["result"]) == ("close_session", "session_01B", "closed")
+    assert entry["summary"].startswith("night run finished | dropped=1")
+
+    stored = json.loads((tmp_path / "meta.json").read_text())["01B"]["closed"]
+    assert stored["dropped"][0]["text"].startswith("[orchestrator] tag and deploy feed-ui to QA")
+
+    rows = json.loads(text(call("board", {})))["rows"]
+    assert "session_01B" not in [r["sid"] for r in rows]
+    shown = json.loads(text(call("board", {"include_archived": True})))["rows"]
+    assert next(r for r in shown if r["sid"] == "session_01B")["status"] == "archived"
+
+    assert tool("send_message", {"sid": "01B", "text": "hi"})["error"]["code"] == "archived"
+    assert tool("close_session", {"sid": "01B"})["already_closed"] is True
+
+
+def test_close_running_session_is_refused_and_changes_nothing(closing, monkeypatch, tmp_path):
+    working(monkeypatch)
+    out = tool("close_session", {"sid": "01A", "reason": "x"})
+    assert out["error"]["code"] == "busy"
+    assert closing.archived == []
+    assert closing.stopped == []
+    meta_file = tmp_path / "meta.json"
+    stored = json.loads(meta_file.read_text()) if meta_file.exists() else {}
+    assert "closed" not in stored.get("01A", {})
+
+
+def test_close_waiting_session_is_refused(closing):
+    assert tool("close_session", {"sid": "01A"})["error"]["code"] == "busy"
+
+
+def test_close_live_session_stops_its_process_first(closing, monkeypatch, tmp_path):
+    monkeypatch.setitem(SESSIONS[0], "status_bucket", "completed")
+    monkeypatch.setitem(SESSIONS[0], "external_metadata", {})
+    (tmp_path / "links.json").write_text(json.dumps({"01A": "/p/-w-infra/local-9.jsonl"}))
+    out = tool("close_session", {"sid": "01A", "reason": "done"})
+    assert out["process"] == "stopped"
+    assert closing.stopped == ["local-9"]
+    assert closing.archived == ["session_01A"]
+
+
+def test_close_still_marks_the_session_closed_when_the_api_refuses(closing, monkeypatch):
+    import requests
+
+    def refused(sid):
+        response = requests.Response()
+        response.status_code = 404
+        raise requests.HTTPError(response=response)
+
+    monkeypatch.setattr(closing, "archive_session", refused)
+    out = tool("close_session", {"sid": "01B", "reason": "x"})
+    assert out["status"] == "archived"
+    assert out["archived_in_api"] is False
+    assert "HTTP 404" in out["note"]
+    assert listed({"status": ["archived"]})["sessions"][0]["sid"] == "session_01B"
+
+
+def test_close_sessions_reports_each_session(closing):
+    out = tool("close_sessions", {"sids": ["01B", "01A"], "reason": "cleanup"})
+    assert out["results"]["01B"]["status"] == "archived"
+    assert out["results"]["01A"]["error"]["code"] == "busy"
+    assert tool("close_sessions", {"sids": []})["error"]["code"] == "invalid_argument"

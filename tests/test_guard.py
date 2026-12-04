@@ -271,3 +271,45 @@ def test_line_read_but_left_undecided_still_leaves_an_audit_line(tmp_path, monke
     # A line with nothing the guard knows about is not logged at all.
     guard.run(hook_input("pytest -q && ls"), CONFIG)
     assert len((tmp_path / "audit.jsonl").read_text().splitlines()) == 1
+
+
+def prompt_input(prompt, local="local-1"):
+    return json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": local, "prompt": prompt})
+
+
+@pytest.fixture
+def closed_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("CC_TAP_STATE_DIR", str(tmp_path))
+    (tmp_path / "links.json").write_text(json.dumps({"01A": "/p/-w-infra/local-1.jsonl"}))
+    dropped = [{"message_id": "m2", "text": "[orchestrator] now tag and deploy feed-ui to QA"}]
+    closed = {"at": "2026-12-04T08:00:00Z", "reason": "night run finished", "dropped": dropped}
+    (tmp_path / "meta.json").write_text(json.dumps({"01A": {"closed": closed}}))
+    return tmp_path
+
+
+def test_dropped_message_is_blocked_when_the_session_is_resumed(closed_session):
+    wrapped = "[orchestrator] now tag and deploy\n  feed-ui to QA\n\nThis came from another Claude session."
+    out = json.loads(guard.run(prompt_input(wrapped), CONFIG))
+    assert out["decision"] == "block"
+    assert "night run finished" in out["reason"]
+    entry = json.loads((closed_session / "audit.jsonl").read_text())
+    assert (entry["tool"], entry["sid"], entry["result"]) == (
+        "guard",
+        "session_01A",
+        "block: dropped-message",
+    )
+
+
+def test_other_prompts_and_other_sessions_pass(closed_session):
+    assert guard.run(prompt_input("[orchestrator] a new request after the resume"), CONFIG) == ""
+    assert guard.run(prompt_input("please continue"), CONFIG) == ""
+    assert (
+        guard.run(prompt_input("[orchestrator] now tag and deploy feed-ui to QA", local="local-2"), CONFIG)
+        == ""
+    )
+    assert not (closed_session / "audit.jsonl").exists()
+
+
+def test_settings_wire_the_prompt_hook():
+    hooks = guard.settings(CONFIG, "/venv/bin/cc_tap_guard")["hooks"]
+    assert hooks["UserPromptSubmit"][0]["hooks"][0]["command"] == "/venv/bin/cc_tap_guard"

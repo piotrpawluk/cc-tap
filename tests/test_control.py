@@ -557,3 +557,25 @@ def test_published_change_gives_the_link_and_the_branch():
     assert seen["mr_urls"] == ["https://gitlab.com/drfirst/peerson/brainstorm/-/merge_requests/199"]
     assert seen["published_branch"] == "PC-1001-rx-notice-only-on-prescribe-request"
     assert seen["published_repo"] == "drfirst/peerson/brainstorm"
+
+
+def typed(uuid, text):
+    return {"uuid": uuid, "type": "user", "message": {"content": text}}
+
+
+def test_undelivered_messages_are_those_after_the_last_sign_of_life():
+    events = [
+        typed("m1", "[orchestrator] deploy to QA"),
+        assistant("a1", "deployed"),
+        result("r1"),
+        typed("m2", "[orchestrator] now tag and deploy feed-ui"),
+        {"uuid": "q", "type": "control_request", "request": {"subtype": "get_context_usage"}},
+        typed("m3", "a note Peter typed himself"),
+        typed("m4", "[orchestrator] and run the QA checks"),
+    ]
+    waiting = control.undelivered_messages(events, control.DEFAULT_CONFIG)
+    assert waiting == [
+        {"message_id": "m2", "text": "[orchestrator] now tag and deploy feed-ui"},
+        {"message_id": "m4", "text": "[orchestrator] and run the QA checks"},
+    ]
+    assert control.undelivered_messages(events[:3], control.DEFAULT_CONFIG) == []

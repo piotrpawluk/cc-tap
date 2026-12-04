@@ -67,6 +67,7 @@ Add to `claude_desktop_config.json`:
 | `wait_session` | Wait for the current turn to end without sending anything; reports denied requests and blocked tool calls |
 | `wait_any` | Wait for the first of several sessions to end its turn or start waiting for the user |
 | `interrupt_session` | Ask a session to stop its current turn (experimental) |
+| `close_session`, `close_sessions` | Stop an idle, offline or failed session's process, archive it, and drop messages it never picked up |
 | `start_session` | Start a background Claude Code session with Remote Control in an allowed directory |
 | `get_session_events`, `list_sessions_raw`, `probe_events` | Diagnostics: raw events and raw API objects |
 
@@ -119,7 +120,7 @@ cc_tap_guard --print-settings > ~/.cc-tap/session-settings.json
 
 The hook reads the text of a command; it cannot see what a script does. Treat it as a safety net
 and give sessions a GitLab token that cannot deploy to production. cc-tap has no tool to approve a permission request, to merge,
-or to archive or delete a session.
+or to delete a session.
 
 ## How it works
 

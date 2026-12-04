@@ -171,9 +171,22 @@ def pending(raw: dict, observed: dict | None = None) -> dict | None:
     return {"kind": "question", "text": text[:PREVIEW_CHARS], "request_id": None}
 
 
-def status(raw: dict, observed: dict | None = None) -> str:
+def is_closed(raw: dict, closed: dict | None) -> bool:
+    """Whether a session closed through cc-tap is still closed.
+
+    The mark holds until the session does something again: resuming it is the owner's
+    decision and reopens it.
+    """
+    if not isinstance(closed, dict) or not closed.get("at"):
+        return False
+    ext = raw.get("external_metadata") or {}
+    acted = max(epoch(raw.get("updated_at", "")), epoch((ext.get("turn") or {}).get("ended_at", "")))
+    return acted <= epoch(closed["at"]) + 5
+
+
+def status(raw: dict, observed: dict | None = None, closed: dict | None = None) -> str:
     observed = observed or {}
-    if _state(raw, "session_status") == "archived":
+    if _state(raw, "session_status") == "archived" or is_closed(raw, closed):
         return "archived"  # nothing can be sent until the session is resumed
     if not worker_alive(raw):
         return "offline"  # the local process is not attached
@@ -237,8 +250,9 @@ def build(raw: dict, local: dict | None, meta: dict | None) -> dict:
         "sid": raw.get("id", ""),
         "title": raw.get("title") or "Untitled",
         "origin": origin(raw),
-        "status": status(raw, observed),
-        "worker_alive": worker_alive(raw) and status(raw, observed) != "offline",
+        "status": status(raw, observed, meta.get("closed")),
+        "worker_alive": worker_alive(raw)
+        and status(raw, observed, meta.get("closed")) not in ("offline", "archived"),
         "permission_mode": raw.get("permission_mode")
         or ext.get("permission_mode")
         or observed.get("permission_mode"),

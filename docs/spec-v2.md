@@ -13,7 +13,7 @@ Orkiestrator umie:
 - wysłać do sesji polecenie i odebrać wynik,
 - wykryć, że sesja czeka na Petera (pytanie, zgoda), i mu to zgłosić.
 
-Poza zakresem: zatwierdzanie zgód w imieniu Petera, merge, wdrożenia na produkcję, archiwizacja i usuwanie sesji, własne powiadomienia systemowe. O sesji czekającej na decyzję Peter dowiaduje się z powiadomień Claude; do tematu wracamy, jeśli okażą się niewystarczające.
+Poza zakresem: zatwierdzanie zgód w imieniu Petera, merge, wdrożenia na produkcję, usuwanie sesji, własne powiadomienia systemowe. Orkiestrator może sesję zamknąć, ale nie usunąć: transkrypt, worktree i gałąź zostają. O sesji czekającej na decyzję Peter dowiaduje się z powiadomień Claude; do tematu wracamy, jeśli okażą się niewystarczające.
 
 cc-tap widzi wyłącznie sesje z włączonym Remote Control. Sesje otwarte bez niego (np. w aplikacji desktopowej z wyłączonym ustawieniem "Connect new sessions to Remote Control") nie pojawiają się na liście.
 
@@ -102,7 +102,7 @@ Statusy:
 - `waiting_permission` - czeka na zgodę na akcję,
 - `error` - tura zakończona błędem,
 - `offline` - sesja bez podłączonego procesu; nie da się do niej pisać, dopóki Peter jej nie wznowi,
-- `archived` - sesja zarchiwizowana; także wymaga wznowienia.
+- `archived` - sesja zarchiwizowana w API albo zamknięta przez `close_session`; także wymaga wznowienia. Zamknięcie przestaje obowiązywać, gdy sesja znów coś zrobi: wznowienie jej to decyzja Petera.
 
 `archived` i `offline` są osobnymi statusami i oba oznaczają `worker_alive: false`. `worker_alive: true` znaczy tylko tyle, że API pokazuje sesję jako podłączoną; sesja działająca w tle bywa uśpiona i budzi się po wiadomości. Sesja staje się `offline` także wtedy, gdy lista z API pokazuje ją jako podłączoną, ale wysłana do niej wiadomość nie doczekała się żadnej reakcji; wraca do zwykłego statusu, gdy znowu coś zrobi.
 
@@ -133,7 +133,7 @@ Identyfikator sesji to zawsze `sid`. Mostek gubi parametr o nazwie `session_id`,
 | Narzędzie | Parametry | Wynik |
 | --- | --- | --- |
 | `list_sessions` | `status[]`, `cwd_prefix`, `jira_key`, `query`, `updated_after`, `origin` (domyślnie `local`), `limit` (50), `cursor` | `sessions[]`, `next_cursor`, `total`, opcjonalnie `linking_pending` |
-| `board` | `cwd_prefix`, `updated_after` | `rows[]`: `jira_key`, `stage`, `status`, `title`, `sid`, opcjonalnie `pending`, `mr_url` oraz `bypass: true` dla sesji pracującej bez pytań o zgodę |
+| `board` | `cwd_prefix`, `updated_after`, `include_archived` (false) | `rows[]`: `jira_key`, `stage`, `status`, `title`, `sid`, opcjonalnie `pending`, `mr_url` oraz `bypass: true` dla sesji pracującej bez pytań o zgodę |
 | `get_session` | `sid` | obiekt sesji oraz `model`, `usage`, `context_usage`, pola statusu z API i dane transkryptu |
 | `set_meta` | `sid`, `jira_key`, `stage`, `mr_url` | zaktualizowany obiekt sesji; wartość `-` czyści pole |
 
@@ -164,6 +164,8 @@ Domyślnie lista i tablica pokazują sesje lokalne aktywne w ostatnich 14 dniach
 | `wait_session` | `sid`, `timeout_s` (100), `through_permission` (true) | wynik bieżącej tury, bez wysyłania czegokolwiek |
 | `wait_any` | `sids[]`, `timeout_s` (100), `through_permission` (false) | `sid` pierwszej sesji, która skończyła turę albo zaczęła czekać na Petera, z wynikiem jej tury; `others` ze stanem pozostałych |
 | `interrupt_session` | `sid` | `status`, `was_running`, `stopped`, `interrupt_confirmed` |
+| `close_session` | `sid`, `reason` | `status: archived`, `process`, `archived_in_api`, `dropped_messages[]` (`message_id` i pierwsze 100 znaków) |
+| `close_sessions` | `sids[]`, `reason` | `results`: wynik albo błąd dla każdej sesji |
 
 Wynik tury (`send_message` z `wait` oraz `wait_session`):
 
@@ -197,6 +199,9 @@ Zasady:
 - Obiekt zwracany przez `start_session` opisuje katalog startowy: `repo` i `branch` są odczytane z dysku, a `permission_mode` to tryb, z którym sesję uruchomiono. Po powiązaniu z transkryptem pola pokazują to, co sesja faktycznie robi.
 - `permission_mode` przyjmuje `default`, `acceptEdits` i `plan`. Tryb `auto` jest dostępny dopiero po włączeniu w konfiguracji. Tryby pomijające zgody nie są oferowane.
 - `interrupt_session` zgłasza `interrupt_confirmed: true` tylko wtedy, gdy zdarzenia sesji pokazują przerwaną turę. Zadania sesji działające w tle nie są zatrzymywane.
+- `close_session` działa tylko dla sesji `idle`, `offline` lub `error`; dla `running` i `waiting_*` zwraca `busy` i niczego nie zmienia. Zatrzymuje proces sesji, jeśli działa (`claude stop`), archiwizuje ją w API i oznacza jako zamkniętą w cc-tap. Gdy API odmówi archiwizacji, sesja jest zamknięta tylko dla cc-tap, a wynik ma `archived_in_api: false`.
+- `dropped_messages` to wiadomości orkiestratora, na które proces sesji nigdy nie zareagował. Nie da się ich usunąć z historii sesji. cc-tap je zapamiętuje, a hook `UserPromptSubmit` blokuje każdą z nich, gdy dotrze do sesji po wznowieniu. Sesja wznowiona bez hooków cc-tap może je wykonać.
+- Tablica domyślnie pomija sesje `archived`; `include_archived: true` je pokazuje.
 
 ### Diagnostyka
 
@@ -211,7 +216,8 @@ Narzędzia v2 zwracają błędy w kształcie `{error: {code, message, hint}}`.
 | `not_found` | nie ma sesji o podanym `sid` |
 | `invalid_argument` | zły parametr, zniekształcony `sid`, niedozwolony `permission_mode` |
 | `busy` | sesja jest w trakcie tury, a nie podano `queue` |
-| `offline` | sesja jest zarchiwizowana, nie ma podłączonego procesu albo nikt nie odebrał wysłanej wiadomości |
+| `offline` | sesja nie ma podłączonego procesu albo nikt nie odebrał wysłanej wiadomości |
+| `archived` | sesja jest zarchiwizowana lub zamknięta; `send_message` jej nie przyjmie |
 | `cwd_not_allowed` | katalog spoza listy dozwolonych |
 | `limit_reached` | działa już maksymalna liczba sesji orkiestratora |
 | `timeout` | historia sesji nie została jeszcze dociągnięta do końca; nic nie wysłano |
@@ -276,7 +282,7 @@ Hook i reguły czytają tekst polecenia. Skrypt wywołujący API GitLaba, np. pr
 - **Pochodzenie wiadomości:** platforma sama oznacza wiadomość wysłaną przez cc-tap jako "Message from another session" i informuje sesję, że nie pochodzi ona od użytkownika i nie zastępuje jego zgody. cc-tap dodaje do tekstu prefiks `[orchestrator]` jako czytelną etykietę.
 - **Tryb bez pytań o zgodę:** sesja w trybie `bypassPermissions` jest widoczna w `permission_mode` i oznaczona na tablicy flagą `bypass`. Hook i reguły `deny` działają także w tym trybie.
 - **Sekrety:** wynik każdego narzędzia przechodzi przez maskowanie: znane formaty tokenów (`glpat-`, `glsa_`, `sk-`, `AKIA`, tokeny GitHuba i Slacka, JWT, klucze PEM), wartości z etykietą typu key, token, secret, password, hasło, dane w adresach URL oraz pary login i hasło po słowie typu "creds". Skróty commitów, tagi obrazów i inne identyfikatory nie są maskowane. Maskowanie to dopasowanie wzorców, nie gwarancja: hasło bez żadnej wskazówki w pobliżu może przejść. Orkiestrator nie przekazuje dalej treści `read_session` w całości, tylko własne streszczenie.
-- **Audyt:** `start_session`, `send_message`, `set_meta`, `interrupt_session`, każda decyzja hooka (zgoda, pytanie, odmowa, z nazwą dopasowanej reguły) oraz odrzucone wywołania trafiają do `~/.cc-tap/audit.jsonl`: czas, narzędzie, `sid`, opis, wynik. Treść wiadomości jest zapisywana jako odcisk SHA-256 z długością. Polecenie ocenione przez hook jest zapisywane jawnie, po maskowaniu sekretów.
+- **Audyt:** `start_session`, `send_message`, `set_meta`, `interrupt_session`, `close_session` (z powodem zamknięcia), każda decyzja hooka (zgoda, pytanie, odmowa, z nazwą dopasowanej reguły) oraz odrzucone wywołania trafiają do `~/.cc-tap/audit.jsonl`: czas, narzędzie, `sid`, opis, wynik. Treść wiadomości jest zapisywana jako odcisk SHA-256 z długością. Polecenie ocenione przez hook jest zapisywane jawnie, po maskowaniu sekretów.
 - **Katalog roboczy:** każda sesja startowana przez `start_session` dostaje własny katalog `~/.cc-tap/scratch/<tytuł>-<id>/` na skrypty i pliki tymczasowe. Jego ścieżka jest w prompcie startowym i w `meta.scratch`, a ustawienia sesji zezwalają na zapis w tym miejscu, żeby sesje nie pisały do `/tmp`.
 - **Limit:** najwyżej 5 sesji w stanie `running` uruchomionych przez orkiestratora jednocześnie; wartość w konfiguracji.
 - **Koszt startu:** nowa sesja zużywa około 130 tys. tokenów kontekstu na samo uruchomienie, bo ładuje pełną konfigurację Claude Code Petera.
@@ -346,6 +352,9 @@ Testy wykonuje się przez mostek `remote-devices`, z rozmowy w aplikacji Claude.
 - [x] Odpowiedź w wątku MR przez `glab api -X POST …/discussions` przechodzi bez pytania, a `glab api -X DELETE` pyta.
 - [x] `glab mr merge` w sesji jest odrzucane przez hook z uzasadnieniem.
 - [ ] Odczyt przez `glab api graphql` przechodzi bez pytania.
+- [ ] Zamknięcie sesji `offline` z jedną wiadomością w kolejce daje status `archived` i wiadomość w `dropped_messages`; po `claude --resume` nic się nie wykonuje.
+- [ ] Zamknięcie sesji `running` zwraca `busy`, a sesja zostaje bez zmian.
+- [ ] Zamknięta sesja nie pojawia się w `board` bez `include_archived`.
 - [x] `read_session` w formacie JSON z `since_event_id` oddaje kolejne zdarzenia bez powtórek i braków, także po odczycie z filtrem `roles`.
 - [x] Zdarzenie `tool` zablokowane przez hook ma `outcome: blocked`.
 - [ ] `read_session` na sesji zawierającej token `glpat-...` zwraca go zamaskowany. Pokryte testami jednostkowymi; na żywo potwierdzone tylko maskowanie haseł.
@@ -376,7 +385,8 @@ Notatka z 2.12.2026 po przeprowadzeniu dwóch zgłoszeń od analizy do scalonego
 | sprawdzenie usprawnień po pierwszym dniu przez mostek | Peter i orkiestrator | w szczególności kształt zdarzenia publikacji zmian (poz. 6) i wysyłka do sesji bez procesu (poz. 1) |
 | osobny token GitLaba dla sesji i chronione środowisko produkcyjne | Peter | jedyna twarda granica dla produkcji |
 | test hooka na prawdziwym pipeline | Peter i orkiestrator | w sesji pracującej na komponencie z GitLaba |
-| zamknięcie sześciu sesji testowych w `~/workspace/simple-rag` | Peter | `claude stop`; cc-tap celowo nie zamyka sesji |
+| sprawdzenie `close_session` przez mostek | Peter i orkiestrator | w szczególności czy API przyjmuje archiwizację i czy porzucona wiadomość nie wykona się po `claude --resume` |
+| zamknięcie sesji testowych i sesji po nocy 3/4 grudnia | orkiestrator | przez `close_sessions` |
 
 ## Zmiany względem wersji roboczej
 
@@ -401,3 +411,4 @@ Notatka z 2.12.2026 po przeprowadzeniu dwóch zgłoszeń od analizy do scalonego
 | audyt | wywołania zmieniające stan | także odmowy, decyzje hooka i wynik tury z blokadą |
 | `read_session` | JSON z `since_event_id` | zrobione; doszły `before`, rola `tool` w jednej linii i format tekstowy |
 | powiadomienia na Macu | własne powiadomienia cc-tap | poza zakresem; na start wystarczają powiadomienia Claude |
+| zamykanie sesji | poza zakresem, robi to Peter | `close_session` i `close_sessions`; usuwanie nadal poza zakresem |

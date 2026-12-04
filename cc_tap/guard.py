@@ -429,7 +429,11 @@ def settings(config: dict, guard_command: str) -> dict:
     hook = {"type": "command", "command": guard_command, "timeout": 10}
     return {
         "permissions": {"allow": allow, "deny": deny},
-        "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]},
+        "hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [hook]}],
+            # Lets the guard stop messages that were dropped when a session was closed.
+            "UserPromptSubmit": [{"hooks": [hook]}],
+        },
     }
 
 
@@ -447,12 +451,49 @@ def _api_session(local_id: str) -> str:
     return ""
 
 
+def _squash(text: str) -> str:
+    return " ".join(text.split())
+
+
+def check_prompt(payload: dict) -> str:
+    """Block a prompt that is a message dropped when its session was closed.
+
+    A message sent to a session whose process was not running stays stored and would run
+    when the session is resumed. close_session records such messages; when one of them
+    arrives after a resume, it is stopped here. Everything else passes untouched.
+    """
+    local_id = str(payload.get("session_id") or "")
+    sid = _api_session(local_id)
+    prompt = _squash(str(payload.get("prompt") or ""))
+    if not sid or not prompt:
+        return ""
+    closed = model.MetaStore().get(sid).get("closed")
+    for dropped in (closed or {}).get("dropped") or []:
+        text = _squash(str(dropped.get("text") or ""))
+        if text and text in prompt:
+            with contextlib.suppress(OSError, ValueError):
+                model.audit(
+                    "guard",
+                    sid,
+                    f"local={local_id} message {dropped.get('message_id')}",
+                    "block: dropped-message",
+                )
+            reason = (
+                "cc-tap: this message was sent before the session was closed by the orchestrator "
+                f"({closed.get('reason') or 'no reason given'}) and was dropped then. It is not run."
+            )
+            return json.dumps({"decision": "block", "reason": reason})
+    return ""
+
+
 def run(stdin_text: str, config: dict) -> str:
     """The hook's stdout for one invocation ('' means no decision)."""
     try:
         payload = json.loads(stdin_text)
     except ValueError:
         return ""
+    if isinstance(payload, dict) and payload.get("hook_event_name") == "UserPromptSubmit":
+        return check_prompt(payload)
     if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
         return ""
     command = str((payload.get("tool_input") or {}).get("command") or "")

@@ -175,6 +175,18 @@ class CCRClient:
         }
         return self._post_events(session_id, [event])
 
+    def archive_session(self, session_id: str) -> dict:
+        """Archive a session, so it no longer shows as open in the Claude apps.
+
+        The endpoint is the one the session list's own archive action is believed to use; it
+        is not documented. Callers must be ready for it to be refused.
+        """
+        resp = self.http.post(
+            f"{API_BASE_URL}/v1/sessions/{self._sid(session_id)}/archive", json={}, timeout=self.timeout
+        )
+        resp.raise_for_status()
+        return resp.json() if resp.content else {}
+
     def send_interrupt(self, session_id: str) -> dict:
         """Ask a session to stop its current turn.
 
