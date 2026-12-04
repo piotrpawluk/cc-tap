@@ -63,6 +63,8 @@ Edit this file to change them; run `cc_tap setup` (or start a session) to apply.
 - Do not use or modify other sessions' worktrees or uncommitted work.
 - Temporary files and scripts go to the session's scratch directory, never to /tmp.
 - If a command is blocked or needs approval, stop and report; do not look for another route.
+- Do not start Claude Code (`claude ...`) from inside this session: nested sessions are not
+  allowed.
 - If something needs a decision only Peter can make: finish the analysis, state the options
   with a recommendation, and carry on with the rest.
 """
