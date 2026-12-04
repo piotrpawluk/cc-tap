@@ -18,7 +18,7 @@ Punkt wyjścia (pomiar na `main`): opisy 15 narzędzi mają ok. 14,7 tys. znakó
 
 ### A1. Uchwyty zamiast `sid`
 
-- Każda sesja dostaje krótki, stały uchwyt, np. `s7`, zapisany w `meta.json`. Uchwyty nie są używane ponownie.
+- Każda sesja dostaje krótki, stały uchwyt, np. `s7`, zapisany w `~/.cc-tap/handles.json`. Uchwyty nie są używane ponownie.
 - Parametr `sid` każdego narzędzia przyjmuje: uchwyt, klucz Jiry (`PC-1001`) albo pełny identyfikator.
 - Klucz Jiry działa, gdy wskazuje dokładnie jedną sesję niezarchiwizowaną. W przeciwnym razie narzędzie zwraca błąd `ambiguous` z listą uchwytów.
 - Wyniki podają uchwyt w polu `id`. Pełny `sid` zwraca tylko `get_session`.
@@ -76,17 +76,17 @@ Dotyczy wszystkich narzędzi poza diagnostycznymi:
 - ścieżki pod katalogiem domowym zaczynają się od `~`; `worktree` i `cwd` są podawane względem `repo`, gdy leżą pod nim;
 - czasy są zapisywane jako `2026-12-04T07:02Z`, bez sekund;
 - listy obiektów o tych samych polach (`list_sessions`, `board`) mają postać `{"cols":[...],"rows":[[...],...]}`;
-- `tools_used` to licznik na narzędzie (`{"Bash":12,"Edit":3}`), nie lista wywołań;
-- `others` w `wait_any` zawiera tylko sesje, których stan zmienił się w czasie czekania;
-- parametr `fields` w `list_sessions` i `get_session` wybiera pola.
+- `tools_used` zostaje listą nazw bez powtórzeń: jest już krótka;
+- parametr `fields` w `list_sessions` i `get_session` wybiera pola; lista sesji domyślnie ma kolumny `id`, `status`, `jira`, `stage`, `title`, `repo`, `branch`, `last`, `pending`, a kolumna pusta we wszystkich wierszach jest pomijana;
+- `compact_results: false` w konfiguracji przywraca pełne obiekty z v2.
 
 ### A5. Mniej narzędzi, krótsze opisy
 
 - `list_sessions_raw`, `get_session_events` i `probe_events` są rejestrowane tylko przy `debug_tools: true` w konfiguracji.
 - `close_sessions` znika: `close_session` przyjmuje jeden identyfikator albo listę.
 - `wait_session` znika: `wait_any` z jednym identyfikatorem robi to samo.
-- Opisy pozostałych narzędzi: jedno zdanie i po jednej linii na parametr. Zasady użycia przechodzą do zasobu `cc-tap://guide`, czytanego raz na rozmowę.
-- Cel: opisy narzędzi poniżej 6 tys. znaków.
+- Opisy pozostałych narzędzi: jedno zdanie i po jednej linii na parametr. Zasady użycia przechodzą do narzędzia `guide`, wywoływanego raz na rozmowę (narzędzie, a nie zasób MCP, bo nie wiadomo, czy mostek przekazuje zasoby).
+- Wynik: 11 narzędzi i 7,8 tys. znaków opisów zamiast 15 narzędzi i 14,7 tys.
 
 ### A6. Dwa pokrętła: model i wysiłek na zadanie
 
@@ -99,7 +99,7 @@ Dotyczy wszystkich narzędzi poza diagnostycznymi:
 
 Lista dozwolonych wartości i wartości domyślne są w konfiguracji (`models`, `efforts`, `default_model`, `default_effort`). Wartość spoza listy daje `invalid_argument`.
 
-Wskazówki dla orkiestratora, w zasobie `cc-tap://guide`:
+Wskazówki dla orkiestratora, w narzędziu `guide`:
 
 | Zadanie | Model | Wysiłek |
 | --- | --- | --- |
@@ -139,7 +139,7 @@ Efekt: koniec tury jest widoczny od razu, bez stronicowania zdarzeń; mniej zapy
 
 ### A9. Angielski między modelami
 
-- Zasób `cc-tap://guide` i styl odpowiedzi ustalają: wiadomości orkiestrator-sesja i raporty są po angielsku.
+- Narzędzie `guide` i styl odpowiedzi ustalają: wiadomości orkiestrator-sesja i raporty są po angielsku.
 - Język artefaktów się nie zmienia: commity, opisy MR, komentarze w Jirze i specyfikacje zostają w języku projektu.
 - Orkiestrator pisze do Petera po polsku.
 
@@ -241,7 +241,7 @@ Punkty 3-5 da się sprawdzić po zainstalowaniu gałęzi (wysyłka poleceń bez 
 ## Kolejność prac
 
 1. Dokończenie sprawdzeń 2-6.
-2. A5, A1, A4: kształt wyników i narzędzi (same testy jednostkowe).
+2. A5, A1, A4: kształt wyników i narzędzi. Zrobione na gałęzi, do sprawdzenia przez mostek.
 3. B1-B3 i A2: konfiguracja sesji i kontrakt odpowiedzi.
 4. A6: model i wysiłek.
 5. A8 i A3: hook `Stop` i `tick`.

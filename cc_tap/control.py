@@ -34,6 +34,10 @@ DEFAULT_CONFIG = {
     "pickup_timeout_s": 25,
     # Pass --remote-control to started sessions; without Remote Control cc-tap cannot see them.
     "start_with_remote_control": True,
+    # Results shortened for a reading model (handles, no empty fields, tables). See wire.py.
+    "compact_results": True,
+    # Offer the diagnostic tools too (list_sessions_raw, get_session_events, probe_events).
+    "debug_tools": False,
 }
 # bypassPermissions and dontAsk are deliberately not offered.
 PERMISSION_MODES = ("default", "acceptEdits", "plan")

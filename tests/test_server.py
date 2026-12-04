@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from cc_tap import server
+from cc_tap import server, wire
 
 SID = "session_01KfYqc1hzxuRoQ3rp4b4aGm"
 RAW = {
@@ -1133,3 +1133,101 @@ def test_close_sessions_reports_each_session(closing):
     assert out["results"]["01B"]["status"] == "archived"
     assert out["results"]["01A"]["error"]["code"] == "busy"
     assert tool("close_sessions", {"sids": []})["error"]["code"] == "invalid_argument"
+
+
+@pytest.fixture
+def compact(v2, monkeypatch):
+    monkeypatch.setattr(server, "COMPACT", True)
+    return v2
+
+
+def test_compact_list_is_a_table_with_handles(compact):
+    out = tool("list_sessions", {})
+    table = out["sessions"]
+    assert table["cols"][:2] == ["id", "status"]
+    ids = [row[0] for row in table["rows"]]
+    assert all(wire.is_handle(i) for i in ids) and len(set(ids)) == len(ids)
+    assert "next_cursor" not in out  # nothing more to page through
+
+
+def test_compact_list_takes_fields_and_rejects_unknown_ones(compact):
+    out = tool("list_sessions", {"fields": ["id", "title"]})
+    assert out["sessions"]["cols"] == ["id", "title"]
+    assert tool("list_sessions", {"fields": ["nope"]})["error"]["code"] == "invalid_argument"
+
+
+def test_handle_from_a_list_is_accepted_by_other_tools(compact):
+    table = tool("list_sessions", {"fields": ["id", "title"]})["sessions"]
+    handle = table["rows"][0][0]
+    got = tool("get_session", {"sid": handle})
+    assert got["id"] == handle
+    assert got["sid"].startswith("session_")  # get_session is where the long ID can be looked up
+
+
+def test_unknown_handle_is_not_found(compact):
+    assert tool("get_session", {"sid": "s999"})["error"]["code"] == "not_found"
+
+
+def test_jira_key_resolves_to_its_one_open_session(compact, tmp_path):
+    (tmp_path / "meta.json").write_text(json.dumps({"01A": {"jira_key": "PC-7"}}))
+    assert tool("get_session", {"sid": "PC-7"})["sid"] == "session_01A"
+
+
+def test_jira_key_with_two_open_sessions_is_ambiguous(compact, tmp_path):
+    (tmp_path / "meta.json").write_text(
+        json.dumps({"01A": {"jira_key": "PC-7"}, "01B": {"jira_key": "PC-7"}})
+    )
+    error = tool("get_session", {"sid": "PC-7"})["error"]
+    assert error["code"] == "ambiguous"
+    assert "s1" in error["message"] and "s2" in error["message"]
+
+
+def test_jira_key_ignores_closed_sessions(compact, tmp_path):
+    stored = {"01A": {"jira_key": "PC-7"}, "01B": {"jira_key": "PC-7", "closed": {"at": "x"}}}
+    (tmp_path / "meta.json").write_text(json.dumps(stored))
+    assert tool("get_session", {"sid": "PC-7"})["sid"] == "session_01A"
+    assert tool("get_session", {"sid": "PC-8"})["error"]["code"] == "not_found"
+
+
+def test_compact_board_is_a_table(compact):
+    rows = tool("board", {})["rows"]
+    assert "id" in rows["cols"] and "status" in rows["cols"]
+    assert all(wire.is_handle(r[rows["cols"].index("id")]) for r in rows["rows"])
+
+
+def test_close_session_takes_a_list(closing):
+    out = tool("close_session", {"sid": ["01B"], "reason": "cleanup"})
+    assert out["results"]["01B"]["status"] == "archived"
+
+
+def test_wait_any_takes_a_single_id(actions, monkeypatch):
+    seen = []
+    monkeypatch.setattr(server, "_wait_any", lambda sids, t, p: seen.append(sids) or "{}")
+    tool("wait_any", {"sids": "01A"})
+    assert seen == [["01A"]]
+
+
+def test_offered_tools_leave_out_diagnostics_and_merged_ones():
+    hidden = server.hidden_tools({"debug_tools": False})
+    assert {
+        "probe_events",
+        "list_sessions_raw",
+        "get_session_events",
+        "wait_session",
+        "close_sessions",
+    } == set(hidden)
+    assert set(server.hidden_tools({"debug_tools": True})) == {"wait_session", "close_sessions"}
+
+
+def test_tool_descriptions_stay_short():
+    import asyncio
+
+    hidden = set(server.hidden_tools({"debug_tools": False}))
+    tools = [t for t in asyncio.run(server.mcp.list_tools()) if t.name not in hidden]
+    size = sum(len(t.description or "") + len(json.dumps(t.inputSchema)) for t in tools)
+    assert size < 9000, size
+
+
+def test_guide_names_the_id_forms():
+    out = text(call("guide", {}))
+    assert "handle" in out and "Jira key" in out

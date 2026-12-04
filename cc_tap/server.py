@@ -18,7 +18,7 @@ from pathlib import Path
 import requests as req_lib
 from mcp.server.fastmcp import FastMCP
 
-from cc_tap import control, model
+from cc_tap import control, model, wire
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
 from cc_tap.guard import scratch_root
@@ -82,13 +82,27 @@ def _with_retry(fn):
         raise
 
 
-def _dumps(value, **_ignored) -> str:
+# Whether results are shortened for a reading model (see wire.py). Set at start-up from the
+# configuration; off here so that the tools' full, regular objects can be tested as such.
+COMPACT = False
+
+
+def _shape(value, full: bool = False):
+    return wire.compact(value, wire.HandleStore().handle, full=full) if COMPACT else value
+
+
+def _dumps(value, full: bool = False, raw: bool = False, **_ignored) -> str:
     """Serialise a tool result as compact JSON with secrets masked.
 
     The reader is a model: no indentation, and non-ASCII text is written as is, because
     an escaped character costs several tokens where the character itself costs about one.
+    `raw` leaves the value as it is, for the diagnostic tools; `full` keeps the long
+    session ID beside the handle.
     """
-    return json.dumps(redact(value), separators=(",", ":"), ensure_ascii=False, default=str)
+    value = redact(value)
+    if not raw:
+        value = _shape(value, full)
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
 def _render(event: dict) -> str | None:
@@ -381,7 +395,7 @@ def _incomplete_note(info: dict) -> str:
 
 
 def _resolve_sid(sid: str, session_id: str) -> str:
-    """Return the session ID from either parameter name.
+    """The session ID a tool was given, which may be a handle (s7) or a Jira key (PC-1001).
 
     `sid` is the preferred name. `session_id` is kept for older callers, but some
     transports drop an argument with that name before it reaches the server.
@@ -390,7 +404,46 @@ def _resolve_sid(sid: str, session_id: str) -> str:
     if not value:
         msg = "Missing session ID: pass it as 'sid' (the 'session_id' argument did not arrive or was empty)."
         raise ValueError(msg)
+    if wire.is_handle(value):
+        known = wire.HandleStore().sid(value)
+        if not known:
+            raise ToolError(
+                "not_found", f"No session has the handle {value}.", "Handles come from list_sessions."
+            )
+        return known
+    if wire.is_jira_key(value):
+        return _sid_for_jira_key(value)
     return value
+
+
+def _sid_for_jira_key(key: str) -> str:
+    """The one open session working on a Jira issue; raises if there is none or several."""
+    meta = model.MetaStore()
+    found = [
+        sid
+        for sid, stored in meta._load().items()
+        if isinstance(stored, dict) and stored.get("jira_key") == key and not stored.get("closed")
+    ]
+    if len(found) > 1:
+        # Sessions archived outside cc-tap carry no mark here; the session list knows them.
+        archived = {r["id"].replace("session_", "") for r in _raw_sessions() if model.status(r) == "archived"}
+        found = [sid for sid in found if sid.replace("session_", "") not in archived]
+    if not found:
+        raise ToolError(
+            "not_found", f"No open session is known for {key}.", "Use a handle from list_sessions."
+        )
+    if len(found) > 1:
+        handles = sorted(wire.HandleStore().handle(_session_prefixed(sid)) for sid in found)
+        raise ToolError(
+            "ambiguous",
+            f"{len(found)} open sessions work on {key}: {', '.join(handles)}.",
+            "Pass one of these handles instead of the Jira key.",
+        )
+    return _session_prefixed(found[0])
+
+
+def _session_prefixed(sid: str) -> str:
+    return sid if sid.startswith("session_") else f"session_{sid}"
 
 
 def _slim(session: dict) -> dict:
@@ -548,25 +601,21 @@ def list_sessions(
     origin: str = "local",
     limit: int = 50,
     cursor: str = "",
+    fields: list[str] | None = None,
 ) -> str:
-    """List Claude Code sessions as JSON objects with cwd, branch, status and Jira key.
-
-    By default only local (Remote Control) sessions active in the last 14 days are listed.
-    A session with no attached process is 'offline', an archived one 'archived'; neither can
-    take a message (worker_alive false). 'repo', 'branch' and 'worktree' describe the
-    repository the session really works in, which for a session started in an umbrella
-    folder is not its cwd; 'repos' lists all of them.
+    """Sessions with repo, branch, status and Jira key; local ones active in the last 14 days.
 
     Args:
-        status: Keep only these statuses: running, idle, waiting_question, waiting_permission,
-            error, offline, archived.
-        cwd_prefix: Keep only sessions whose working directory is this directory or below it.
-        jira_key: Keep only sessions for this issue key (e.g. 'PC-866').
-        query: Keep only sessions whose title or sid contains this text (case-insensitive).
-        updated_after: ISO date or time; replaces the default 14-day window ('1970-01-01' for all).
+        status: Keep only these statuses.
+        cwd_prefix: Keep only sessions working at or below this directory.
+        jira_key: Keep only sessions for this issue key.
+        query: Text the title or ID must contain.
+        updated_after: ISO date or time replacing the 14-day window ('1970-01-01' for all).
         origin: 'local' (default), 'cloud' or 'all'.
         limit: Page size (default 50).
         cursor: 'next_cursor' of the previous page.
+        fields: Columns to return; default id, status, jira, stage, title, repo, branch,
+            last, pending. Also: cwd, worktree, mode, created, last_assistant, preview, mr, alive.
     """
     if origin not in ("local", "cloud", "all"):
         raise ValueError("origin must be 'local', 'cloud' or 'all'")
@@ -587,6 +636,14 @@ def list_sessions(
     page = sessions[start : start + max(limit, 1)]
     more = start + len(page) < len(sessions)
     out = {"sessions": page, "next_cursor": str(start + len(page)) if more else None, "total": len(sessions)}
+    if COMPACT:
+        unknown_fields = set(fields or []) - set(wire.SESSION_COLUMNS)
+        if unknown_fields:
+            raise ValueError(
+                f"unknown fields: {sorted(unknown_fields)}; allowed: {list(wire.SESSION_COLUMNS)}"
+            )
+        shaped = _shape(redact({"sessions": page}))["sessions"]
+        out["sessions"] = wire.table(shaped, wire.SESSION_COLUMNS, fields or wire.DEFAULT_SESSION_COLUMNS)
     if unlinked:
         out["linking_pending"] = unlinked
         out["note"] = (
@@ -598,12 +655,12 @@ def list_sessions(
 @mcp.tool()
 @_errors
 def board(cwd_prefix: str = "", updated_after: str = "", include_archived: bool = False) -> str:
-    """Compact daily overview: one row per session, grouped by Jira key.
+    """One row per session, grouped by Jira key: the daily overview.
 
     Args:
-        cwd_prefix: Keep only sessions whose working directory is this directory or below it.
-        updated_after: ISO date or time; replaces the default 14-day window.
-        include_archived: Also show archived sessions, including those closed with close_session.
+        cwd_prefix: Keep only sessions working at or below this directory.
+        updated_after: ISO date or time replacing the 14-day window.
+        include_archived: Also show archived and closed sessions.
     """
     sessions, unlinked = _session_objects("local", updated_after)
     rows = []
@@ -630,16 +687,29 @@ def board(cwd_prefix: str = "", updated_after: str = "", include_archived: bool 
     out: dict = {"rows": rows}
     if unlinked:
         out["linking_pending"] = unlinked
-    return json.dumps(redact(out), separators=(",", ":"), ensure_ascii=False, default=str)
+    if COMPACT:
+        columns = {
+            "jira": lambda r: r.get("jira_key"),
+            "stage": lambda r: r.get("stage"),
+            "status": lambda r: r.get("status"),
+            "title": lambda r: r.get("title"),
+            "id": lambda r: r.get("id"),
+            "pending": lambda r: r.get("pending"),
+            "mr": lambda r: r.get("mr_url"),
+            "bypass": lambda r: r.get("bypass"),
+        }
+        out["rows"] = wire.table(_shape(redact(rows)), columns, list(columns))
+    return _dumps(out)
 
 
 @mcp.tool()
 @_errors
-def get_session(sid: str) -> str:
-    """Full details of one session: the session object plus model, token usage and local transcript.
+def get_session(sid: str, fields: list[str] | None = None) -> str:
+    """Everything known about one session, including its full ID, model and context size.
 
     Args:
-        sid: The session ID (with or without 'session_' prefix).
+        sid: Handle, Jira key or session ID.
+        fields: Keep only these top-level fields.
     """
     sid = _resolve_sid(sid, "")
     raw = _with_retry(lambda c: c.get_session(sid))
@@ -671,19 +741,21 @@ def get_session(sid: str) -> str:
         out["local"] = {
             k: local.get(k) for k in ("transcript", "local_session_id", "transcript_modified_at", "linked_by")
         }
-    return _dumps(out)
+    if fields:
+        out = {k: v for k, v in out.items() if k in fields or k == "sid"}
+    return _dumps(out, full=True)
 
 
 @mcp.tool()
 @_errors
 def set_meta(sid: str, jira_key: str = "", stage: str = "", mr_url: str = "") -> str:
-    """Set orchestration data of a session. Only the fields given are changed; '-' clears a field.
+    """Set a session's Jira key, stage or MR URL; '-' clears a field.
 
     Args:
-        sid: The session ID (with or without 'session_' prefix).
+        sid: Handle, Jira key or session ID.
         jira_key: Issue key, e.g. 'PC-866'.
-        stage: One of analysis, spec_ready, dev, mr_open, merged, deployed_qa, done.
-        mr_url: URL of the merge request.
+        stage: One of the workflow stages (see guide).
+        mr_url: Merge request URL.
     """
     sid = _resolve_sid(sid, "")
     if stage and stage != "-" and stage not in model.STAGES:
@@ -730,7 +802,9 @@ def list_sessions_raw(status_filter: str = "", limit: int = 10, query: str = "",
     shown = data[:limit] if limit > 0 else data
     if not full:
         shown = [_slim(s) for s in shown]
-    return _dumps({"matched": len(data), "returned": len(shown), "api_page": api_page, "sessions": shown})
+    return _dumps(
+        {"matched": len(data), "returned": len(shown), "api_page": api_page, "sessions": shown}, raw=True
+    )
 
 
 @mcp.tool()
@@ -745,26 +819,17 @@ def read_session(
     include_tool_output: bool = False,
     format: str = "json",
 ) -> str:
-    """Read the conversation of a Claude Code session.
-
-    Returns JSON: events[] with event_id, role, text and ts, oldest first. Secrets are masked.
+    """What was said in a session, newest last, as {event_id, role, text, ts} entries.
 
     Args:
-        sid: The session ID (with or without 'session_' prefix).
-        session_id: Deprecated alias of sid.
-        last_n: Number of events to return (default 20). Only events of the requested roles count.
-        since_event_id: Return what happened after this event (an event_id from an earlier result),
-            oldest first. If more follows than fits, 'truncated' is true and 'next_since_event_id'
-            continues from the last event returned.
-        before: Without since_event_id: read events older than this point instead of the newest
-            ones. Either an event_id or an ISO date/time such as '2026-11-05'.
-        roles: Which roles to return: user, assistant, tool, interrupted, error. Default: all but
-            tool. A tool event is one line naming the tool and what it ran, with 'outcome': ok,
-            error, blocked (stopped by a rule or hook) or denied (refused by the user). 'ok' means
-            the call ran and the tool reported no error, not that the command achieved its goal.
-        max_chars: Hard upper bound on the total size of the event texts (default 8000).
-        include_tool_output: With the tool role, also return tool results, cut to their first line.
-        format: 'json' (default) or 'text' for a plain transcript without tool events.
+        sid: Handle, Jira key or session ID.
+        last_n: How many entries (default 20).
+        since_event_id: Return only entries after this event ('next_since_event_id' of a previous read).
+        before: An event_id or ISO time; read backwards from there.
+        roles: Keep only these roles: user, assistant, tool, error, interrupted.
+        max_chars: Hard limit on the total text length.
+        include_tool_output: Add the first line of each tool result.
+        format: 'json' (default) or 'text'.
     """
     session_id = _resolve_sid(sid, session_id)
     before = before.strip()
@@ -823,7 +888,7 @@ def read_session(
             out["warning"] = _incomplete_note(info)
         elif before and not info["reached_before"]:
             out["warning"] = f"did not reach {before} within the paging limit; nothing that old was read"
-    return json.dumps(out, separators=(",", ":"), ensure_ascii=False, default=str)
+    return json.dumps(_shape(out), separators=(",", ":"), ensure_ascii=False, default=str)
 
 
 def _read_session_text(session_id: str, last_n: int, before: str, max_chars: int) -> str:
@@ -937,7 +1002,7 @@ def probe_events(sid: str, params: str = "") -> str:
         }
 
     variants = [v.strip() for v in params.split(";")] if params.strip() else [""]
-    return _dumps([probe(v) for v in variants if v or len(variants) == 1], indent=2, default=str)
+    return _dumps([probe(v) for v in variants if v or len(variants) == 1], raw=True)
 
 
 def _audit_turn(tool: str, sid: str, result: dict) -> None:
@@ -1109,28 +1174,15 @@ async def send_message(
     queue: bool = False,
     message_id: str = "",
 ) -> str:
-    """Send a message to a session, optionally waiting for its reply.
-
-    The message is prefixed with the sender tag (default '[orchestrator]') so the session and
-    its owner can tell it from the user's own messages. Every call is written to the audit log.
-
-    A message counts as sent only once the session's process reacts to it. If nothing reacts
-    within about 25 s the call returns error 'offline' (with message_id, delivered: true,
-    picked_up: false) instead of 'sent': the process is not running.
+    """Send a message to a session; with wait, return the result of the turn it starts.
 
     Args:
-        sid: The session ID (with or without 'session_' prefix).
-        text: The message.
-        wait: If true, wait until the session finishes its turn, starts waiting for the user
-            (status waiting_permission / waiting_question with 'pending'), or timeout_s passes
-            (status running, timed_out true). A turn that ends while background tasks are still
-            running is not finished. Otherwise return once the message was picked up.
-        timeout_s: How long to wait (default 100). Capped at the configured max_wait_s (110) so
-            the call returns its own result before the bridge cuts it off; a capped call says
-            so in timeout_capped_to. Keep waiting with wait_session.
-        queue: Send even if the session is in the middle of a turn (otherwise error 'busy').
-        message_id: Optional UUID chosen by the caller. A retry with the same message_id is not
-            delivered twice: if the session already has it, the call only waits for the reply.
+        sid: Handle, Jira key or session ID.
+        text: The message. A text starting with '/' is sent as a slash command.
+        wait: Wait for the turn to end and return its result (default false).
+        timeout_s: How long to wait (default 100).
+        queue: Send even if the session is in the middle of a turn (default false: busy error).
+        message_id: A UUID of your own; sending the same one twice sends once.
     """
     return await asyncio.to_thread(
         _errors(_send_message, "send_message"), sid, text, wait, timeout_s, queue, message_id
@@ -1259,18 +1311,18 @@ def _close_session(sid: str, reason: str) -> dict:
 
 
 @mcp.tool()
-async def close_session(sid: str, reason: str = "") -> str:
-    """Close a session: stop its process, archive it and drop messages it never picked up.
+async def close_session(sid: str | list[str], reason: str = "") -> str:
+    """Close sessions that are idle, offline or in error: stop the process and archive.
 
-    Only an idle, offline or failed session can be closed; for a running or waiting one the
-    call returns error 'busy' (use interrupt_session first). The transcript, worktree and
-    branch are kept, and read_session keeps working. Messages the orchestrator sent that the
-    session never reacted to are returned in dropped_messages.
+    The transcript, worktree and branch stay. Returns the orchestrator messages the session
+    never read as dropped_messages.
 
     Args:
-        sid: The session ID (with or without 'session_' prefix).
-        reason: Why it is closed; written to the audit log.
+        sid: One or several handles, Jira keys or session IDs.
+        reason: Why, for the audit log.
     """
+    if isinstance(sid, list):
+        return await close_sessions(sid, reason)
     return await asyncio.to_thread(
         _errors(lambda s, r: _dumps(_close_session(s, r)), "close_session"), sid, reason
     )
@@ -1322,19 +1374,15 @@ def _wait_any(sids: list[str], timeout_s: int, through_permission: bool) -> str:
 
 
 @mcp.tool()
-async def wait_any(sids: list[str], timeout_s: int = 100, through_permission: bool = False) -> str:
-    """Wait for the first of several sessions to end its turn or start waiting for the user.
-
-    Returns that session's sid with the result of its turn, as wait_session would, and
-    'others' with what is known about the rest. A session whose turn is already over is
-    returned at once, so pass only sessions that are working. On timeout sid is null.
+async def wait_any(sids: list[str] | str, timeout_s: int = 100, through_permission: bool = False) -> str:
+    """Wait for the first of the given sessions to end its turn or start waiting for Peter.
 
     Args:
-        sids: Session IDs to watch.
-        timeout_s: How long to wait (default 100; capped at the configured max_wait_s).
-        through_permission: If true, a session waiting for the user's decision does not end
-            the wait (default false: it is returned, so the user can be told).
+        sids: One or several handles, Jira keys or session IDs.
+        timeout_s: How long to wait (default 100).
+        through_permission: Keep waiting while a session waits for Peter's decision (default false).
     """
+    sids = [sids] if isinstance(sids, str) else sids
     return await asyncio.to_thread(_errors(_wait_any), sids, timeout_s, through_permission)
 
 
@@ -1375,10 +1423,10 @@ def _interrupt_session(sid: str) -> str:
 
 @mcp.tool()
 async def interrupt_session(sid: str) -> str:
-    """Stop the current turn of a session and report its status afterwards.
+    """Stop the current turn of a session.
 
     Args:
-        sid: The session ID (with or without 'session_' prefix).
+        sid: Handle, Jira key or session ID.
     """
     return await asyncio.to_thread(_errors(_interrupt_session, "interrupt_session"), sid)
 
@@ -1505,22 +1553,67 @@ async def start_session(
     branch: str = "",
     permission_mode: str = "default",
 ) -> str:
-    """Start a new background Claude Code session in an allowed directory and return it.
-
-    The session runs as a Claude Code background agent with Remote Control. Before it edits
-    files, Claude Code moves a background session into its own git worktree.
+    """Start a background Claude Code session with Remote Control in an allowed directory.
 
     Args:
-        cwd: Working directory; must be one of the allowed directories or below one.
-        prompt: The task. It is prefixed with the sender tag.
-        title: Session title (default: the jira_key).
-        jira_key: Issue key stored in the session's meta.
-        branch: Git branch the session is told to work on.
-        permission_mode: default, acceptEdits or plan ('auto' only if enabled in the config).
+        cwd: Directory to start in; must be at or below an allowed directory.
+        prompt: The first message.
+        title: Session name.
+        jira_key: Issue key to record.
+        branch: Git branch the session should work on.
+        permission_mode: 'default', 'acceptEdits', 'plan', or 'auto' if enabled in the configuration.
     """
     return await asyncio.to_thread(
         _errors(_start_session, "start_session"), cwd, prompt, title, jira_key, branch, permission_mode
     )
+
+
+GUIDE = """cc-tap guide (read once per conversation).
+
+IDs: every tool takes `sid` as a handle (s7), a Jira key (PC-1001, if exactly one open
+session works on it) or the full session ID. Results name sessions by handle in `id`.
+Results are shortened: empty and default fields are left out (no `pending` = nothing
+pending, no `worker_alive` = as the status implies), paths start at ~ or at the repo (./x),
+times are UTC to the minute, lists come as {cols, rows}.
+
+Statuses: running, idle, waiting_question, waiting_permission (both wait for Peter),
+error, offline (no process: Peter must resume it), archived (closed).
+
+Daily loop: board for the overview; send_message with wait=true to give work and get the
+turn's result; wait_any to wait for sessions already working; read_session for what a
+session said (since_event_id for only the new part). Do not poll with list_sessions.
+
+Turn results: status idle does not mean the request was carried out. Check tools_blocked
+and permission_denied; with empty tools_used read the response. After a blocked or denied
+command do not ask for it again another way: tell Peter.
+
+Limits that hold whatever you send: production deploys and merges are Peter's; cc-tap has
+no tool to approve a permission prompt; start_session only works in allowed directories.
+
+Ending work: close_session for idle, offline or error sessions (interrupt_session first if
+one is running). It returns the messages the session never read in dropped_messages.
+
+Slash commands (/compact <focus>, /clear, /model <name>, /effort <level>) are sent as they
+are, without the sender tag, when the text starts with '/'.
+"""
+
+DEBUG_TOOLS = ("list_sessions_raw", "get_session_events", "probe_events")
+# Kept as functions, no longer offered: close_session and wait_any take one ID or several.
+MERGED_TOOLS = ("close_sessions", "wait_session")
+
+
+def hidden_tools(config: dict) -> list[str]:
+    """Tools left out of what the server offers, to keep its description short."""
+    hidden = list(MERGED_TOOLS)
+    if not config.get("debug_tools"):
+        hidden += DEBUG_TOOLS
+    return hidden
+
+
+@mcp.tool()
+def guide() -> str:
+    """How to use these tools; read once per conversation."""
+    return GUIDE
 
 
 def main():
@@ -1533,6 +1626,12 @@ def main():
     )
     args = parser.parse_args()
 
+    global COMPACT
+    config = control.load_config()
+    COMPACT = bool(config.get("compact_results"))
+    remove = getattr(mcp, "remove_tool", None)  # absent in older versions of the MCP library
+    for name in hidden_tools(config) if remove else []:
+        remove(name)
     mcp.run(transport=args.transport)
 
 
