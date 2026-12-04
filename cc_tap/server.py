@@ -1212,9 +1212,13 @@ def _close_session(sid: str, reason: str) -> dict:
 
     process = "not_running"
     if model.worker_alive(raw):
-        transcript = LinkStore().get(full_id)
-        local_id = Path(transcript).stem if transcript and not transcript.startswith("none:") else ""
-        process = control.stop_process(config, local_id) if local_id else "stop_failed: local session unknown"
+        # `claude stop` takes the short ID printed at the start, not the transcript's ID.
+        bg_id = str(model.MetaStore().get(full_id).get("bg_id") or "")
+        if not bg_id:
+            transcript = LinkStore().get(full_id)
+            local_id = Path(transcript).stem if transcript and not transcript.startswith("none:") else ""
+            bg_id = control.find_background_id(config, local_id, str(raw.get("title") or ""))
+        process = control.stop_process(config, bg_id) if bg_id else "stop_failed: background ID unknown"
 
     archived_in_api, api_note = True, ""
     try:
@@ -1461,6 +1465,9 @@ def _start_session(
             "It probably runs without Remote Control. Check 'claude agents' on the Mac.",
         )
     stored = {"started_by": control.STARTED_BY, "scratch": str(scratch)}
+    bg_id = control.background_id(f"{done.stdout}\n{done.stderr}")
+    if bg_id:
+        stored["bg_id"] = bg_id  # what `claude stop` needs when the session is closed
     if jira_key:
         stored["jira_key"] = jira_key
     meta.set(found["id"], stored)

@@ -589,8 +589,69 @@ def undelivered_messages(events: list[dict], config: dict) -> list[dict]:
     return waiting
 
 
+_BG_ID_RE = re.compile(r"backgrounded\s*\S?\s*([0-9a-f]{6,16})\b")
+
+
+def background_id(output: str) -> str:
+    """The short ID that `claude --bg` prints for the session it started, or ''."""
+    found = _BG_ID_RE.search(output or "")
+    return found.group(1) if found else ""
+
+
+def _strings(value) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return []
+
+
+def find_background_id(config: dict, local_id: str, title: str) -> str:
+    """Look a session up in `claude agents --json` and return the ID `claude stop` takes.
+
+    `claude stop` knows a background session by its short ID, not by the ID of its
+    transcript. A session matches if the listing names its transcript ID anywhere, or,
+    failing that, if exactly one listed session carries its title. Returns '' when the
+    listing cannot be read or nothing matches without doubt.
+    """
+    try:
+        done = subprocess.run(
+            [config["claude_bin"], "agents", "--json", "--all"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+        listed = json.loads(done.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    if isinstance(listed, dict):
+        listed = next((v for v in listed.values() if isinstance(v, list)), [])
+    entries = [e for e in listed if isinstance(e, dict)] if isinstance(listed, list) else []
+
+    def short(entry: dict) -> str:
+        for key in ("id", "shortId", "short_id", "jobId", "job_id"):
+            if isinstance(entry.get(key), str) and entry[key]:
+                return entry[key]
+        return ""
+
+    by_local = [e for e in entries if local_id and local_id in _strings(e)]
+    if len(by_local) == 1:
+        return short(by_local[0])
+    by_title = [e for e in entries if title and title in _strings(e)]
+    if len(by_title) == 1:
+        return short(by_title[0])
+    return ""
+
+
 def stop_process(config: dict, local_id: str) -> str:
-    """Stop a background session's process with `claude stop`; returns what happened."""
+    """Stop a background session's process with `claude stop`; returns what happened.
+
+    `local_id` is the ID `claude stop` takes: the short ID printed by `claude --bg`.
+    """
     try:
         done = subprocess.run(
             [config["claude_bin"], "stop", local_id],

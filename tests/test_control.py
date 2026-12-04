@@ -579,3 +579,30 @@ def test_undelivered_messages_are_those_after_the_last_sign_of_life():
         {"message_id": "m4", "text": "[orchestrator] and run the QA checks"},
     ]
     assert control.undelivered_messages(events[:3], control.DEFAULT_CONFIG) == []
+
+
+def test_background_id_is_read_from_the_launch_output():
+    assert control.background_id("backgrounded · e1e77810\n  claude attach e1e77810") == "e1e77810"
+    assert (
+        control.background_id("Starting background service…\nbackgrounded · 7c5dcf5d my-name") == "7c5dcf5d"
+    )
+    assert control.background_id("something else") == ""
+
+
+def test_find_background_id_matches_transcript_id_then_unique_title(monkeypatch):
+    listing = [
+        {"id": "e1e77810", "name": "probe", "sessionId": "aaa"},
+        {"id": "7c5dcf5d", "name": "other", "sessionId": "c9d24809"},
+        {"id": "11111111", "name": "twin"},
+        {"id": "22222222", "name": "twin"},
+    ]
+
+    class Done:
+        stdout = json.dumps(listing)
+
+    monkeypatch.setattr(control.subprocess, "run", lambda *a, **k: Done())
+    config = {"claude_bin": "claude"}
+    assert control.find_background_id(config, "c9d24809", "probe") == "7c5dcf5d"
+    assert control.find_background_id(config, "unknown", "probe") == "e1e77810"
+    assert control.find_background_id(config, "unknown", "twin") == ""  # two sessions share the title
+    assert control.find_background_id(config, "unknown", "missing") == ""
