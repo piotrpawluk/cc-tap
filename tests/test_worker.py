@@ -83,5 +83,9 @@ def test_settings_carry_memory_excludes_and_the_compact_window(monkeypatch):
     out = worker.settings(config, "cc_tap_guard")
     assert out["claudeMdExcludes"] == ["/Users/x/.claude/CLAUDE.md", "**/.claude/rules/learning.md"]
     assert out["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "200000"
-    plain = worker.settings(dict(control.DEFAULT_CONFIG), "cc_tap_guard")
+    plain = worker.settings({**control.DEFAULT_CONFIG, "worker_compact_window": 0}, "cc_tap_guard")
     assert "claudeMdExcludes" not in plain and "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in plain["env"]
+    assert (
+        worker.settings(dict(control.DEFAULT_CONFIG), "x")["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]
+        == "200000"
+    )

@@ -54,7 +54,7 @@ DEFAULT_CONFIG = {
     # Memory files (CLAUDE.md, rules) worker sessions do not load: paths or globs, ~ allowed.
     "worker_memory_excludes": [],
     # Above this many tokens a worker session compacts its context; 0 leaves Claude Code's default.
-    "worker_compact_window": 0,
+    "worker_compact_window": 200000,
 }
 # bypassPermissions and dontAsk are deliberately not offered.
 PERMISSION_MODES = ("default", "acceptEdits", "plan")

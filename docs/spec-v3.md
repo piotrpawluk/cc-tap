@@ -124,7 +124,7 @@ Po przerwie dłuższej niż czas życia cache (domyślnie 1 h na planie Petera, 
 - Obiekt sesji dostaje `ctx` (zajęty kontekst w tys. tokenów) i `ctx_pct` (procent okna), oba z `external_metadata.context_usage` w API (`used_tokens`, `max_tokens`; okno bywa różne przy tym samym modelu), oraz `cold: true`, gdy od ostatniej aktywności minęło więcej niż `cache_ttl_s`.
 - `send_message` do sesji zimnej z `ctx` powyżej `cold_ctx_warn_k` (domyślnie 60) wysyła wiadomość i dodaje w wyniku `note` z kosztem. Nie odmawia.
 - `handoff_session(sid, prompt, model, effort, note)` zastępuje sesję nową w tym samym katalogu: z `note: true` najpierw prosi starą o notatkę przekazania w pliku scratch (makro `handoff`), potem ją zamyka i startuje nową z tą notatką i nowym zadaniem. Z `note: false` pomija pierwszy krok, gdy kontekst dla następcy ma już orkiestrator. To jedyna droga do zmiany modelu lub wysiłku i do wyczyszczenia kontekstu.
-- Do decyzji: niższy próg automatycznej kompakcji w sesjach roboczych (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, np. 200 tys. tokenów zamiast okna 400 tys. lub 1 mln). Ogranicza koszt każdego zimnego odczytu, kosztem wcześniejszej utraty szczegółów w długich zadaniach.
+- Sesje robocze kompaktują kontekst automatycznie po przekroczeniu 200 tys. tokenów (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, klucz `worker_compact_window`; `0` zostawia domyślne zachowanie Claude Code). Pomiar z 4 grudnia: sześć otwartych sesji roboczych miało od 225 do 364 tys. tokenów. Niższy próg ogranicza koszt każdej wiadomości i każdego zimnego odczytu, kosztem wcześniejszej utraty szczegółów w długich zadaniach.
 
 Reguła dla orkiestratora: po `done` kończącym zgłoszenie wybiera `handoff_session` bez notatki (ten sam komponent, następne zgłoszenie) albo `close_session`. Sesji nie zostawia się bezczynnej z dużym kontekstem.
 
@@ -186,7 +186,7 @@ Po starcie cc-tap czyta zdarzenie `init` sesji, które podaje `model`, `effort` 
 | `awaySummaryEnabled` | `false` | jak wyżej |
 | `env.CLAUDE_CODE_SUBAGENT_MODEL` | `haiku` | tańsze subagenty |
 | `claudeMdExcludes` | lista z `worker_memory_excludes` w konfiguracji (domyślnie pusta) | pliki pamięci (`CLAUDE.md`, reguły), których sesje robocze nie ładują; do potwierdzenia przez mostek, że działa z pliku `--settings` |
-| `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` | `worker_compact_window` z konfiguracji (domyślnie nieustawione) | niższy próg automatycznej kompakcji (A7) |
+| `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` | `worker_compact_window` z konfiguracji (domyślnie 200000) | niższy próg automatycznej kompakcji (A7) |
 | `hooks.Stop`, `hooks.Notification` | `cc_tap_guard` | sygnał końca tury (A8) |
 
 `CLAUDE.md` projektu jest ładowany jak dotąd: sesja potrzebuje zasad repozytorium. Czasu życia cache nie ustawiamy; na planie Petera domyślnie wynosi 1 h. Limit wyjścia poleceń (`BASH_MAX_OUTPUT_LENGTH`) zostaje domyślny.
@@ -268,6 +268,6 @@ Przed krokiem 2 i po kroku 6 ten sam scenariusz: start sesji, jedno zadanie do M
 | 3 | pamięć automatyczna w sesjach roboczych | wyłączona. Na próbę, do korekty |
 | 4 | lista i treść makr | lista z B4, spisana przez orkiestratora Petera z historii poleceń; tworzenie MR wchodzi do `implement`, doszły `jira` i `status` |
 | 7 | gdzie leży treść makr i zasad stałych | poza repozytorium, w `~/.cc-tap/` (repozytorium jest publiczne) |
-| 8 | niższy próg automatycznej kompakcji w sesjach roboczych | otwarte; patrz A7 |
+| 8 | niższy próg automatycznej kompakcji w sesjach roboczych | tak, 200 tys. tokenów (Peter, 4 grudnia) |
 | 5 | usunięcie `wait_session` i `close_sessions` | tak |
 | 6 | zakres angielskiego | tylko wiadomości orkiestrator-sesja i raporty; artefakty w języku projektu |
