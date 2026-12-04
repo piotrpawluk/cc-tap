@@ -186,7 +186,7 @@ O tym, czy wywołanie się wykonało, zostało zablokowane czy odrzucone, cc-tap
 
 Zasady:
 
-- `send_message` do sesji `offline` lub `archived` zwraca błąd `offline`; do sesji `running` zwraca `busy`, chyba że podano `queue: true`.
+- `send_message` do sesji `offline` zwraca błąd `offline`, do sesji `archived` błąd `archived`; do sesji `running` zwraca `busy`, chyba że podano `queue: true`.
 - Wiadomość liczy się jako wysłana dopiero wtedy, gdy sesja na nią zareaguje: jej proces wyemituje zdarzenie albo lista sesji pokaże ją w trakcie tury. Same zdarzenia nie wystarczą, bo sesja pisząca jedną długą odpowiedź nie emituje nic, dopóki jej nie skończy; z tego samego powodu `response_so_far` bywa puste aż do końca długiej odpowiedzi. Gdy przez około 25 s nic nie zareaguje, `send_message` zwraca błąd `offline` z `message_id`, `delivered: true` i `picked_up: false`, a sesja jest od tej chwili pokazywana jako `offline`. Wiadomość została zapisana i może się wykonać po wznowieniu sesji, więc przed ponowieniem orkiestrator sprawdza `read_session`.
 - `message_id` to opcjonalny identyfikator UUID nadany przez wywołującego. Ponowienie z tym samym `message_id` nie dostarcza wiadomości drugi raz: jeśli sesja już ją ma, wywołanie tylko czeka na odpowiedź i zwraca `duplicate: true`.
 - Czas oczekiwania jest ograniczony do `max_wait_s` (domyślnie 110 s), poniżej limitu mostka wynoszącego około 140 s. Dłuższe oczekiwanie realizuje się kolejnymi wywołaniami `wait_session`.
@@ -394,15 +394,15 @@ Notatka z 2.12.2026 po przeprowadzeniu dwóch zgłoszeń od analizy do scalonego
 | --- | --- | --- |
 | gubienie `session_id` | hipoteza: mostek usuwa pole | potwierdzone; wszystkie narzędzia używają `sid` |
 | `cwd` i gałąź | z listy sesji | z lokalnego transkryptu; `null`, gdy transkrypt usunięto |
-| status | sześć wartości | doszedł `offline`; `archived` tylko dla sesji chmurowych |
-| ukrywanie starych sesji | `include_archived` | okno 14 dni po `last_activity_at`, sterowane przez `updated_after` |
+| status | sześć wartości | doszedł `offline`; `archived` także dla sesji zamkniętych przez `close_session` |
+| ukrywanie starych sesji | `include_archived` | okno 14 dni po `last_activity_at`, sterowane przez `updated_after`; `include_archived` zostaje tylko w `board` |
 | `last_message_preview` | ostatnia wiadomość asystenta | streszczenie ostatniej tury z API |
 | `use_worktree` | parametr `start_session` | usunięty; sesja w tle sama wybiera worktree |
 | `permission_mode` | dowolny | zamknięta lista, `auto` tylko po włączeniu |
 | wynik `send_message` z `wait` | odpowiedź albo `pending` | doszły `tools_used`, `tools_blocked`, `permission_denied` |
 | oczekiwanie na decyzję Petera | brak | nowe narzędzie `wait_session` |
 | `interrupt_session` | status po przerwaniu | trzy pola rozróżniające zatrzymanie od potwierdzonego przerwania |
-| kody błędów | sześć | doszły `offline` i `limit_reached` |
+| kody błędów | sześć | doszły `offline`, `limit_reached` i `archived` |
 | ochrona produkcji | reguły odmowy dla `helm` i `kubectl`, potem dla CI/CD | hook `cc_tap_guard`, reguły `deny` jako druga warstwa, token GitLaba jako trzecia |
 | rutynowa praca z GitLabem | pytanie o zgodę przy każdym zapisie przez API i nieznanym poleceniu `glab ci` | hook wprost zezwala na odczyty, komentarze w MR, wdrożenia QA i staging oraz tagi `snapshot/` |
 | nazwy jobów | nieznane | `qa_aoa_deploy`, `stg_aoa_deploy`, `prod_aoa_deploy` |
