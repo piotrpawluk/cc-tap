@@ -1,6 +1,6 @@
 # cc-tap v3 - oszczędna komunikacja między modelami
 
-Status: propozycja do akceptacji. Opisuje zmiany względem [spec-v2.md](spec-v2.md), która pozostaje opisem tego, co działa na `main`. Praca toczy się na osobnej gałęzi; `main` zmienia się dopiero po testach przez mostek.
+Status: propozycja do akceptacji. Kopia do czytania: https://claude.ai/artifact/4QFNMJj2ioj547fAvqcHVC (synchronizowana po każdej zmianie tego pliku). Opisuje zmiany względem [spec-v2.md](spec-v2.md), która pozostaje opisem tego, co działa na `main`. Praca toczy się na osobnej gałęzi; `main` zmienia się dopiero po testach przez mostek.
 
 ## Cel
 
@@ -43,7 +43,7 @@ Klucze są opcjonalne i krótkie: `mr`, `branch`, `pipeline`, `qa`, `stg`, `file
 
 Po stronie cc-tap:
 
-- wynik tury (`send_message` z `wait`, `wait_session`, `wait_any`, `tick`) ma pole `report` z rozłożoną linią: `{state, mr, ..., text}`;
+- wynik tury (`send_message` z `wait`, `wait_any`, `tick`) ma pole `report` z rozłożoną linią: `{state, mr, ..., text}`;
 - pole `response` z pełnym tekstem jest pomijane, gdy raport istnieje. Parametr `detail: "full"` je przywraca; `read_session` działa bez zmian;
 - gdy sesja nie podała raportu, wynik ma `report: null` i `response` ucięte do 600 znaków. Nie jest to błąd;
 - `meta.stage` i `meta.mr_url` są uzupełniane z raportu, jeśli orkiestrator nie ustawił ich sam.
