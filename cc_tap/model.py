@@ -171,6 +171,17 @@ def pending(raw: dict, observed: dict | None = None) -> dict | None:
     return {"kind": "question", "text": text[:PREVIEW_CHARS], "request_id": None}
 
 
+def context_size(ext: dict) -> dict:
+    """How full the session's context is: thousands of tokens and percent of its window."""
+    usage = ext.get("context_usage")
+    if not isinstance(usage, dict) or not isinstance(usage.get("used_tokens"), int):
+        return {}
+    out = {"ctx": round(usage["used_tokens"] / 1000)}
+    if isinstance(usage.get("max_tokens"), int) and usage["max_tokens"] > 0:
+        out["ctx_pct"] = round(100 * usage["used_tokens"] / usage["max_tokens"])
+    return out
+
+
 def is_closed(raw: dict, closed: dict | None) -> bool:
     """Whether a session closed through cc-tap is still closed.
 
@@ -265,6 +276,7 @@ def build(raw: dict, local: dict | None, meta: dict | None) -> dict:
         "last_activity_at": _iso(activity) if activity else None,
         "last_assistant_at": observed.get("last_assistant_at"),
         "last_message_preview": preview[:PREVIEW_CHARS],
+        **context_size(ext),
         "pending": pending(raw, observed),
         "meta": {
             "jira_key": jira_key,

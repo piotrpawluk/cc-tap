@@ -579,6 +579,9 @@ def _session_objects(origin: str, updated_after: str) -> tuple[list[dict], int]:
         _keep_derived_jira_key(session, stored)
         sessions.append(session)
     sessions = [s for s in sessions if model.epoch(s["last_activity_at"] or "") >= cutoff]
+    config = control.load_config()
+    for session in sessions:
+        _mark_cold(session, config)
     sessions.sort(key=lambda s: s["last_activity_at"] or "", reverse=True)
     return sessions, unlinked
 
@@ -614,8 +617,9 @@ def list_sessions(
         origin: 'local' (default), 'cloud' or 'all'.
         limit: Page size (default 50).
         cursor: 'next_cursor' of the previous page.
-        fields: Columns to return; default id, status, jira, stage, title, repo, branch,
-            last, pending. Also: cwd, worktree, mode, created, last_assistant, preview, mr, alive.
+        fields: Columns to return; default id, status, jira, stage, title, repo, branch, last,
+            pending, ctx, cold. Also: cwd, worktree, mode, created, last_assistant, preview, mr,
+            alive, model, effort.
     """
     if origin not in ("local", "cloud", "all"):
         raise ValueError("origin must be 'local', 'cloud' or 'all'")
@@ -730,6 +734,7 @@ def get_session(sid: str, fields: list[str] | None = None) -> str:
     _keep_derived_jira_key(out, stored)
     if not caught_up:
         out["warning"] = "Still reading this session's history; fields read from its events may be stale."
+    _mark_cold(out, control.load_config())
     out["model"] = ext.get("last_served_model") or ext.get("model") or raw.get("configured_model")
     out["usage"] = ext.get("usage")
     out["context_usage"] = ext.get("context_usage")
@@ -1156,6 +1161,14 @@ def _send_message(
     config = control.load_config()
     wait_s, capped = _capped(timeout_s, config)
     client = _get_client()
+    size = model.context_size(raw.get("external_metadata") or {}).get("ctx") or 0
+    idle_for = time.time() - model.epoch(raw.get("updated_at") or "")
+    if status == "idle" and idle_for > int(config["cache_ttl_s"]) and size > int(config["cold_ctx_warn_k"]):
+        capped = {
+            **capped,
+            "note": f"This session was idle past the cache lifetime: the message made it re-read {size}k "
+            "tokens of context. For unrelated work, handoff_session or a new session is cheaper.",
+        }
 
     already = next((i for i, e in enumerate(tail) if message_id and e.get("uuid") == message_id), None)
     if already is not None:
@@ -1191,7 +1204,7 @@ def _send_message(
         if not _picked_up(client, full_id, cursor, pickup_s):
             raise _no_worker(full_id, message_id, pickup_s)
         _remember(full_id, {"unanswered_send_at": None, "last_user_at": model._iso(time.time())})
-        return _dumps({"message_id": message_id, "status": "sent", "picked_up": True})
+        return _dumps({"message_id": message_id, "status": "sent", "picked_up": True, **capped})
 
     result = control.wait_for_reply(
         client, full_id, cursor, wait_s, pickup_timeout_s=pickup_s, is_working=lambda: _is_working(full_id)
@@ -1433,6 +1446,16 @@ async def wait_any(
 
 
 TICK_KEPT = 20
+HANDOFF_MACRO = f"/{worker.PLUGIN}:handoff"
+HANDOFF_NOTE_WAIT_S = 90
+
+
+def _mark_cold(session: dict, config: dict) -> dict:
+    """Flag an idle session whose prompt cache has run out: its next turn re-reads everything."""
+    idle_for = time.time() - model.epoch(session.get("last_activity_at") or "")
+    if session.get("status") == "idle" and idle_for > int(config.get("cache_ttl_s") or 3600):
+        session["cold"] = True
+    return session
 
 
 def _local_id(full_id: str) -> str:
@@ -1442,7 +1465,6 @@ def _local_id(full_id: str) -> str:
 
 
 def _tick(since: str) -> str:
-    config = control.load_config()
     sessions, _ = _session_objects("local", "")
     sessions = [s for s in sessions if s["status"] != "archived"]
     path = state_path("tick.json")
@@ -1457,7 +1479,6 @@ def _tick(since: str) -> str:
     before = snaps.get(since or last)
     baseline = before is None
 
-    now = time.time()
     handle = wire.HandleStore().handle if COMPACT else (lambda sid: sid)
     snap: dict = {}
     done, waiting, errors = [], [], []
@@ -1465,8 +1486,7 @@ def _tick(since: str) -> str:
         sid, status = s["sid"], s["status"]
         turn = turns.read(_local_id(sid))
         marker = turn.get("prompt_id") or turn.get("at") or s["last_assistant_at"] or ""
-        idle_for = now - model.epoch(s["last_activity_at"] or "")
-        cold = status == "idle" and idle_for > int(config.get("cache_ttl_s") or 3600)
+        cold = bool(s.get("cold"))
         snap[sid] = [status, marker, cold]
         was = (before or {}).get(sid)
         changed = was is None or was[:2] != [status, marker]
@@ -1510,14 +1530,10 @@ def _tick(since: str) -> str:
 
 @mcp.tool()
 async def tick(since: str = "") -> str:
-    """What changed in the open sessions since the last tick: one call per wake-up.
-
-    Returns a cursor and, only where there is something: done (turns that ended, with
-    their report), waiting (for Peter), errors, running and cold (idle past the cache
-    lifetime: the next message re-reads the whole context). Nothing changed: only the cursor.
+    """What changed in the open sessions since the last tick; call it on every wake-up.
 
     Args:
-        since: A cursor from an earlier tick, to read again from there.
+        since: An earlier cursor, to read again from there.
     """
     return await asyncio.to_thread(_errors(_tick), since)
 
@@ -1723,6 +1739,86 @@ def _not_applied(full_id: str, model_name: str, effort: str, permission_mode: st
     return control.not_applied(init, model_name, effort, permission_mode) if init else {}
 
 
+def _handoff_session(sid: str, prompt: str, model_name: str, effort: str, note: bool) -> str:
+    if not prompt.strip():
+        raise ValueError("prompt is empty")
+    full_id = _resolve_sid(sid, "")
+    raw = _with_retry(lambda c: c.get_session(full_id))
+    full_id = raw.get("id", full_id)
+    local = _with_retry(lambda c: local_info(c, full_id, LinkStore(), CursorStore()))
+    stored = model.MetaStore().get(full_id)
+    old = model.build(raw, local, stored)
+    cwd = old["worktree"] or old["cwd"]
+    if not cwd:
+        raise ToolError(
+            "not_found", "The directory this session works in is not known.", "Use start_session instead."
+        )
+    config = control.load_config()
+    note_file = ""
+    if note:
+        asked = json.loads(
+            _send_message(full_id, HANDOFF_MACRO, True, HANDOFF_NOTE_WAIT_S, False, "", "full")
+        )
+        report = asked.get("report") or {}
+        note_file = str(report.get("file") or "")
+        if report.get("state") != "done" or not note_file:
+            raise ToolError(
+                "handoff_failed",
+                f"The session did not report a handoff note (status {asked.get('status')}).",
+                "It is still open. Read it, or call again with note: false and the context in the prompt.",
+            )
+        lead = f"You continue the work of an earlier session. Read its handoff note first: {note_file}"
+        prompt = f"{lead}\n\n{prompt}"
+    closed = _close_session(full_id, "handed off to a new session")
+    mode = old["permission_mode"] if old["permission_mode"] in control.permission_modes(config) else "default"
+    try:
+        started = json.loads(
+            _start_session(
+                cwd,
+                prompt,
+                old["title"],
+                old["meta"]["jira_key"] or "",
+                "",
+                mode,
+                model_name or stored.get("model") or "",
+                effort or stored.get("effort") or "",
+            )
+        )
+    except ToolError as e:
+        raise ToolError(
+            e.code,
+            f"The old session is closed but the new one did not start: {e.message}",
+            f"Start it with start_session in {cwd}." + (f" Handoff note: {note_file}" if note_file else ""),
+        ) from e
+    handle = wire.HandleStore().handle if COMPACT else (lambda value: value)
+    out = {**started, "replaced": handle(full_id), "note_file": note_file}
+    if closed.get("dropped_messages"):
+        out["dropped_messages"] = closed["dropped_messages"]
+    model.audit(
+        "handoff_session",
+        full_id,
+        f"note={bool(note_file)}",
+        f"new={started.get('sid') or started.get('id')}",
+    )
+    return _dumps(out)
+
+
+@mcp.tool()
+async def handoff_session(sid: str, prompt: str, model: str = "", effort: str = "", note: bool = True) -> str:
+    """Close a session and start a fresh one in its directory: clears context, can change model.
+
+    Args:
+        sid: The idle session to replace.
+        prompt: The task for the new session.
+        model: Default: the old session's.
+        effort: Default: the old session's.
+        note: Have the old session write a handoff note for the new one first (default true).
+    """
+    return await asyncio.to_thread(
+        _errors(_handoff_session, "handoff_session"), sid, prompt, model, effort, note
+    )
+
+
 @mcp.tool()
 async def start_session(
     cwd: str,
@@ -1822,6 +1918,12 @@ his language.
 
 Limits that hold whatever you send: production deploys and merges are Peter's; cc-tap has
 no tool to approve a permission prompt.
+
+Context: `ctx` is a session's context in thousands of tokens, `cold` marks an idle session
+past the cache lifetime. handoff_session(sid, prompt, model, effort, note) closes a session
+and starts a fresh one in the same directory: after a ticket is done and the next one is
+unrelated use note=false; to continue long work with a clean context keep note=true (the
+old session writes a handoff note first). It is also the only way to change model or effort.
 
 Ending work: close_session for idle, offline or error sessions (interrupt_session first if
 one is running). It returns the messages the session never read in dropped_messages.

@@ -248,7 +248,7 @@ Dodatkowo: krótki identyfikator sesji w tle to pierwsze 8 znaków identyfikator
 3. B1-B3 i A2: `cc_tap setup`, styl odpowiedzi, zasady stałe, raport `R:`. Zrobione na gałęzi, do sprawdzenia przez mostek.
 4. A6: `model` i `effort` w `start_session`, porównanie ze zdarzeniem `init` (`not_applied`). Zrobione na gałęzi.
 5. A8 i A3: hooki `Stop` i `Notification`, `tick`. Zrobione na gałęzi, do sprawdzenia przez mostek.
-6. A7 i B4: `ctx`, `cold`, `handoff_session`, wgranie makr.
+6. A7 i B4: `ctx`, `cold`, `handoff_session`, wgranie makr. Zrobione na gałęzi (makra sprawdzone przez mostek: uruchamiają się przez narzędzie `Skill`); `handoff_session` do sprawdzenia przez mostek.
 7. Aktualizacja `spec-v2.md` do stanu po scaleniu i synchronizacja kopii w Claude Docs.
 
 Po każdym kroku test przez mostek na gałęzi.

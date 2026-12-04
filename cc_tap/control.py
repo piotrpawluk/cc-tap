@@ -49,6 +49,8 @@ DEFAULT_CONFIG = {
     "subagent_model": "haiku",
     # How long the prompt cache of an idle session lasts; after that its next turn is costly.
     "cache_ttl_s": 3600,
+    # A message to an idle session past that lifetime gets a note when its context is larger.
+    "cold_ctx_warn_k": 60,
 }
 # bypassPermissions and dontAsk are deliberately not offered.
 PERMISSION_MODES = ("default", "acceptEdits", "plan")

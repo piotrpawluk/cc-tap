@@ -106,7 +106,8 @@ def test_tick_reports_only_what_changed(monkeypatch):
 
 def test_tick_marks_idle_sessions_past_the_cache_lifetime(monkeypatch):
     monkeypatch.setattr(server.time, "time", lambda: server.model.epoch("2026-12-04T12:00:00Z"))
-    out = tick(monkeypatch, [session("session_a", "idle", at="2026-12-04T10:00:00Z")])
+    old = server._mark_cold(session("session_a", "idle", at="2026-12-04T10:00:00Z"), {"cache_ttl_s": 3600})
+    out = tick(monkeypatch, [old])
     assert out["cold"] == ["session_a"]
 
 

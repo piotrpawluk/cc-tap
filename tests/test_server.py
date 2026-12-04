@@ -1225,7 +1225,7 @@ def test_tool_descriptions_stay_short():
     hidden = set(server.hidden_tools({"debug_tools": False}))
     tools = [t for t in asyncio.run(server.mcp.list_tools()) if t.name not in hidden]
     size = sum(len(t.description or "") + len(json.dumps(t.inputSchema)) for t in tools)
-    assert size < 9000, size
+    assert size < 10000, size  # 13 tools; tick and handoff_session came with v3
 
 
 def test_guide_names_the_id_forms():
@@ -1282,3 +1282,43 @@ def test_reply_without_a_report_is_cut_when_compact(compact):
 def test_full_results_keep_the_reply_as_it_is(v2):
     out = server._present_turn("session_01A", {"status": "idle", "response": "x" * 2000})
     assert len(out["response"]) == 2000
+
+
+def test_handoff_closes_the_old_session_and_starts_one_with_the_note(fake, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        server, "local_info", lambda c, sid, links, cursors, **kw: {"cwd": "/w/infra", "worktree": None}
+    )
+
+    def send(sid, text_, wait, timeout_s, queue, message_id, detail=""):
+        calls.append(("send", text_))
+        return json.dumps({"status": "idle", "report": {"state": "done", "file": "~/s/handoff.md"}})
+
+    def close(sid, reason):
+        calls.append(("close", sid))
+        return {"sid": sid, "status": "archived", "dropped_messages": []}
+
+    def start(cwd, prompt, title, jira_key, branch, mode, model_name="", effort=""):
+        calls.append(("start", cwd, prompt, model_name, effort))
+        return json.dumps({"sid": "session_new", "status": "running"})
+
+    monkeypatch.setattr(server, "_send_message", send)
+    monkeypatch.setattr(server, "_close_session", close)
+    monkeypatch.setattr(server, "_start_session", start)
+    out = tool("handoff_session", {"sid": SID, "prompt": "Next: PC-2.", "model": "sonnet"})
+    assert [c[0] for c in calls] == ["send", "close", "start"]
+    assert calls[0][1] == "/cc-tap-worker:handoff"
+    assert calls[2][1] == "/w/infra" and calls[2][3] == "sonnet"
+    assert "~/s/handoff.md" in calls[2][2] and calls[2][2].endswith("Next: PC-2.")
+    assert out["sid"] == "session_new" and out["replaced"] == SID and out["note_file"] == "~/s/handoff.md"
+
+
+def test_handoff_keeps_the_old_session_when_no_note_was_written(fake, monkeypatch):
+    monkeypatch.setattr(
+        server, "local_info", lambda c, sid, links, cursors, **kw: {"cwd": "/w/infra", "worktree": None}
+    )
+    monkeypatch.setattr(server, "_send_message", lambda *a, **k: json.dumps({"status": "idle"}))
+    closed = []
+    monkeypatch.setattr(server, "_close_session", lambda sid, reason: closed.append(sid))
+    out = tool("handoff_session", {"sid": SID, "prompt": "Next."})
+    assert out["error"]["code"] == "handoff_failed" and closed == []
