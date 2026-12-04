@@ -18,13 +18,13 @@ from pathlib import Path
 import requests as req_lib
 from mcp.server.fastmcp import FastMCP
 
-from cc_tap import control, model
+from cc_tap import control, model, turns, wire, worker
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
 from cc_tap.guard import scratch_root
 from cc_tap.local import LinkStore, git_info, link_many, local_info, read_local_info
 from cc_tap.redact import redact, redact_text
-from cc_tap.tail import CursorStore, extend_back, read_tail
+from cc_tap.tail import CursorStore, extend_back, read_tail, state_path
 
 logger = logging.getLogger(__name__)
 
@@ -82,13 +82,27 @@ def _with_retry(fn):
         raise
 
 
-def _dumps(value, **_ignored) -> str:
+# Whether results are shortened for a reading model (see wire.py). Set at start-up from the
+# configuration; off here so that the tools' full, regular objects can be tested as such.
+COMPACT = False
+
+
+def _shape(value, full: bool = False):
+    return wire.compact(value, wire.HandleStore().handle, full=full) if COMPACT else value
+
+
+def _dumps(value, full: bool = False, raw: bool = False, **_ignored) -> str:
     """Serialise a tool result as compact JSON with secrets masked.
 
     The reader is a model: no indentation, and non-ASCII text is written as is, because
     an escaped character costs several tokens where the character itself costs about one.
+    `raw` leaves the value as it is, for the diagnostic tools; `full` keeps the long
+    session ID beside the handle.
     """
-    return json.dumps(redact(value), separators=(",", ":"), ensure_ascii=False, default=str)
+    value = redact(value)
+    if not raw:
+        value = _shape(value, full)
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
 def _render(event: dict) -> str | None:
@@ -381,7 +395,7 @@ def _incomplete_note(info: dict) -> str:
 
 
 def _resolve_sid(sid: str, session_id: str) -> str:
-    """Return the session ID from either parameter name.
+    """The session ID a tool was given, which may be a handle (s7) or a Jira key (PC-1001).
 
     `sid` is the preferred name. `session_id` is kept for older callers, but some
     transports drop an argument with that name before it reaches the server.
@@ -390,7 +404,46 @@ def _resolve_sid(sid: str, session_id: str) -> str:
     if not value:
         msg = "Missing session ID: pass it as 'sid' (the 'session_id' argument did not arrive or was empty)."
         raise ValueError(msg)
+    if wire.is_handle(value):
+        known = wire.HandleStore().sid(value)
+        if not known:
+            raise ToolError(
+                "not_found", f"No session has the handle {value}.", "Handles come from list_sessions."
+            )
+        return known
+    if wire.is_jira_key(value):
+        return _sid_for_jira_key(value)
     return value
+
+
+def _sid_for_jira_key(key: str) -> str:
+    """The one open session working on a Jira issue; raises if there is none or several."""
+    meta = model.MetaStore()
+    found = [
+        sid
+        for sid, stored in meta._load().items()
+        if isinstance(stored, dict) and stored.get("jira_key") == key and not stored.get("closed")
+    ]
+    if len(found) > 1:
+        # Sessions archived outside cc-tap carry no mark here; the session list knows them.
+        archived = {r["id"].replace("session_", "") for r in _raw_sessions() if model.status(r) == "archived"}
+        found = [sid for sid in found if sid.replace("session_", "") not in archived]
+    if not found:
+        raise ToolError(
+            "not_found", f"No open session is known for {key}.", "Use a handle from list_sessions."
+        )
+    if len(found) > 1:
+        handles = sorted(wire.HandleStore().handle(_session_prefixed(sid)) for sid in found)
+        raise ToolError(
+            "ambiguous",
+            f"{len(found)} open sessions work on {key}: {', '.join(handles)}.",
+            "Pass one of these handles instead of the Jira key.",
+        )
+    return _session_prefixed(found[0])
+
+
+def _session_prefixed(sid: str) -> str:
+    return sid if sid.startswith("session_") else f"session_{sid}"
 
 
 def _slim(session: dict) -> dict:
@@ -526,6 +579,9 @@ def _session_objects(origin: str, updated_after: str) -> tuple[list[dict], int]:
         _keep_derived_jira_key(session, stored)
         sessions.append(session)
     sessions = [s for s in sessions if model.epoch(s["last_activity_at"] or "") >= cutoff]
+    config = control.load_config()
+    for session in sessions:
+        _mark_cold(session, config)
     sessions.sort(key=lambda s: s["last_activity_at"] or "", reverse=True)
     return sessions, unlinked
 
@@ -548,25 +604,22 @@ def list_sessions(
     origin: str = "local",
     limit: int = 50,
     cursor: str = "",
+    fields: list[str] | None = None,
 ) -> str:
-    """List Claude Code sessions as JSON objects with cwd, branch, status and Jira key.
-
-    By default only local (Remote Control) sessions active in the last 14 days are listed.
-    A session with no attached process is 'offline', an archived one 'archived'; neither can
-    take a message (worker_alive false). 'repo', 'branch' and 'worktree' describe the
-    repository the session really works in, which for a session started in an umbrella
-    folder is not its cwd; 'repos' lists all of them.
+    """Sessions with repo, branch, status and Jira key; local ones active in the last 14 days.
 
     Args:
-        status: Keep only these statuses: running, idle, waiting_question, waiting_permission,
-            error, offline, archived.
-        cwd_prefix: Keep only sessions whose working directory is this directory or below it.
-        jira_key: Keep only sessions for this issue key (e.g. 'PC-866').
-        query: Keep only sessions whose title or sid contains this text (case-insensitive).
-        updated_after: ISO date or time; replaces the default 14-day window ('1970-01-01' for all).
+        status: Keep only these statuses.
+        cwd_prefix: Keep only sessions working at or below this directory.
+        jira_key: Keep only sessions for this issue key.
+        query: Text the title or ID must contain.
+        updated_after: ISO date or time replacing the 14-day window ('1970-01-01' for all).
         origin: 'local' (default), 'cloud' or 'all'.
         limit: Page size (default 50).
         cursor: 'next_cursor' of the previous page.
+        fields: Columns to return; default id, status, jira, stage, title, repo, branch, last,
+            pending, ctx, cold. Also: cwd, worktree, mode, created, last_assistant, preview, mr,
+            alive, model, effort.
     """
     if origin not in ("local", "cloud", "all"):
         raise ValueError("origin must be 'local', 'cloud' or 'all'")
@@ -587,6 +640,14 @@ def list_sessions(
     page = sessions[start : start + max(limit, 1)]
     more = start + len(page) < len(sessions)
     out = {"sessions": page, "next_cursor": str(start + len(page)) if more else None, "total": len(sessions)}
+    if COMPACT:
+        unknown_fields = set(fields or []) - set(wire.SESSION_COLUMNS)
+        if unknown_fields:
+            raise ValueError(
+                f"unknown fields: {sorted(unknown_fields)}; allowed: {list(wire.SESSION_COLUMNS)}"
+            )
+        shaped = _shape(redact({"sessions": page}))["sessions"]
+        out["sessions"] = wire.table(shaped, wire.SESSION_COLUMNS, fields or wire.DEFAULT_SESSION_COLUMNS)
     if unlinked:
         out["linking_pending"] = unlinked
         out["note"] = (
@@ -598,12 +659,12 @@ def list_sessions(
 @mcp.tool()
 @_errors
 def board(cwd_prefix: str = "", updated_after: str = "", include_archived: bool = False) -> str:
-    """Compact daily overview: one row per session, grouped by Jira key.
+    """One row per session, grouped by Jira key: the daily overview.
 
     Args:
-        cwd_prefix: Keep only sessions whose working directory is this directory or below it.
-        updated_after: ISO date or time; replaces the default 14-day window.
-        include_archived: Also show archived sessions, including those closed with close_session.
+        cwd_prefix: Keep only sessions working at or below this directory.
+        updated_after: ISO date or time replacing the 14-day window.
+        include_archived: Also show archived and closed sessions.
     """
     sessions, unlinked = _session_objects("local", updated_after)
     rows = []
@@ -616,7 +677,7 @@ def board(cwd_prefix: str = "", updated_after: str = "", include_archived: bool 
             "jira_key": s["meta"]["jira_key"],
             "stage": s["meta"]["stage"],
             "status": s["status"],
-            "title": s["title"][:40],
+            "title": s["title"] if len(s["title"]) <= 40 else s["title"][:39] + "…",
             "sid": s["sid"],
         }
         if s["pending"]:
@@ -630,16 +691,29 @@ def board(cwd_prefix: str = "", updated_after: str = "", include_archived: bool 
     out: dict = {"rows": rows}
     if unlinked:
         out["linking_pending"] = unlinked
-    return json.dumps(redact(out), separators=(",", ":"), ensure_ascii=False, default=str)
+    if COMPACT:
+        columns = {
+            "jira": lambda r: r.get("jira_key"),
+            "stage": lambda r: r.get("stage"),
+            "status": lambda r: r.get("status"),
+            "title": lambda r: r.get("title"),
+            "id": lambda r: r.get("id"),
+            "pending": lambda r: r.get("pending"),
+            "mr": lambda r: r.get("mr_url"),
+            "bypass": lambda r: r.get("bypass"),
+        }
+        out["board"] = wire.table(_shape(redact(out.pop("rows"))), columns, list(columns))
+    return _dumps(out)
 
 
 @mcp.tool()
 @_errors
-def get_session(sid: str) -> str:
-    """Full details of one session: the session object plus model, token usage and local transcript.
+def get_session(sid: str, fields: list[str] | None = None) -> str:
+    """Everything known about one session, including its full ID, model and context size.
 
     Args:
-        sid: The session ID (with or without 'session_' prefix).
+        sid: Handle, Jira key or session ID.
+        fields: Keep only these top-level fields.
     """
     sid = _resolve_sid(sid, "")
     raw = _with_retry(lambda c: c.get_session(sid))
@@ -660,6 +734,7 @@ def get_session(sid: str) -> str:
     _keep_derived_jira_key(out, stored)
     if not caught_up:
         out["warning"] = "Still reading this session's history; fields read from its events may be stale."
+    _mark_cold(out, control.load_config())
     out["model"] = ext.get("last_served_model") or ext.get("model") or raw.get("configured_model")
     out["usage"] = ext.get("usage")
     out["context_usage"] = ext.get("context_usage")
@@ -671,19 +746,29 @@ def get_session(sid: str) -> str:
         out["local"] = {
             k: local.get(k) for k in ("transcript", "local_session_id", "transcript_modified_at", "linked_by")
         }
-    return _dumps(out)
+    if COMPACT:
+        last_turn = turns.read(_local_id(full_id)).get("text") or ""
+        report = control.parse_report(last_turn) or control.parse_report(
+            str(out.get("last_message_preview") or ""), loose=True
+        )
+        if report:  # the same shape a turn result has; the preview would only repeat it
+            out["report"] = report
+            out.pop("last_message_preview")
+    if fields:
+        out = {k: v for k, v in out.items() if k in fields or k == "sid"}
+    return _dumps(out, full=True)
 
 
 @mcp.tool()
 @_errors
 def set_meta(sid: str, jira_key: str = "", stage: str = "", mr_url: str = "") -> str:
-    """Set orchestration data of a session. Only the fields given are changed; '-' clears a field.
+    """Set a session's Jira key, stage or MR URL; '-' clears a field.
 
     Args:
-        sid: The session ID (with or without 'session_' prefix).
+        sid: Handle, Jira key or session ID.
         jira_key: Issue key, e.g. 'PC-866'.
-        stage: One of analysis, spec_ready, dev, mr_open, merged, deployed_qa, done.
-        mr_url: URL of the merge request.
+        stage: One of the workflow stages (see guide).
+        mr_url: Merge request URL.
     """
     sid = _resolve_sid(sid, "")
     if stage and stage != "-" and stage not in model.STAGES:
@@ -730,7 +815,9 @@ def list_sessions_raw(status_filter: str = "", limit: int = 10, query: str = "",
     shown = data[:limit] if limit > 0 else data
     if not full:
         shown = [_slim(s) for s in shown]
-    return _dumps({"matched": len(data), "returned": len(shown), "api_page": api_page, "sessions": shown})
+    return _dumps(
+        {"matched": len(data), "returned": len(shown), "api_page": api_page, "sessions": shown}, raw=True
+    )
 
 
 @mcp.tool()
@@ -745,26 +832,17 @@ def read_session(
     include_tool_output: bool = False,
     format: str = "json",
 ) -> str:
-    """Read the conversation of a Claude Code session.
-
-    Returns JSON: events[] with event_id, role, text and ts, oldest first. Secrets are masked.
+    """What was said in a session, newest last, as {event_id, role, text, ts} entries.
 
     Args:
-        sid: The session ID (with or without 'session_' prefix).
-        session_id: Deprecated alias of sid.
-        last_n: Number of events to return (default 20). Only events of the requested roles count.
-        since_event_id: Return what happened after this event (an event_id from an earlier result),
-            oldest first. If more follows than fits, 'truncated' is true and 'next_since_event_id'
-            continues from the last event returned.
-        before: Without since_event_id: read events older than this point instead of the newest
-            ones. Either an event_id or an ISO date/time such as '2026-11-05'.
-        roles: Which roles to return: user, assistant, tool, interrupted, error. Default: all but
-            tool. A tool event is one line naming the tool and what it ran, with 'outcome': ok,
-            error, blocked (stopped by a rule or hook) or denied (refused by the user). 'ok' means
-            the call ran and the tool reported no error, not that the command achieved its goal.
-        max_chars: Hard upper bound on the total size of the event texts (default 8000).
-        include_tool_output: With the tool role, also return tool results, cut to their first line.
-        format: 'json' (default) or 'text' for a plain transcript without tool events.
+        sid: Handle, Jira key or session ID.
+        last_n: How many entries (default 20).
+        since_event_id: Return only entries after this event ('next_since_event_id' of a previous read).
+        before: An event_id or ISO time; read backwards from there.
+        roles: Keep only these roles: user, assistant, tool, error, interrupted.
+        max_chars: Hard limit on the total text length.
+        include_tool_output: Add the first line of each tool result.
+        format: 'json' (default) or 'text'.
     """
     session_id = _resolve_sid(sid, session_id)
     before = before.strip()
@@ -823,7 +901,7 @@ def read_session(
             out["warning"] = _incomplete_note(info)
         elif before and not info["reached_before"]:
             out["warning"] = f"did not reach {before} within the paging limit; nothing that old was read"
-    return json.dumps(out, separators=(",", ":"), ensure_ascii=False, default=str)
+    return json.dumps(_shape(out), separators=(",", ":"), ensure_ascii=False, default=str)
 
 
 def _read_session_text(session_id: str, last_n: int, before: str, max_chars: int) -> str:
@@ -937,7 +1015,7 @@ def probe_events(sid: str, params: str = "") -> str:
         }
 
     variants = [v.strip() for v in params.split(";")] if params.strip() else [""]
-    return _dumps([probe(v) for v in variants if v or len(variants) == 1], indent=2, default=str)
+    return _dumps([probe(v) for v in variants if v or len(variants) == 1], raw=True)
 
 
 def _audit_turn(tool: str, sid: str, result: dict) -> None:
@@ -1030,7 +1108,36 @@ def _finish_turn(tool: str, full_id: str, result: dict) -> dict:
     return result
 
 
-def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool, message_id: str) -> str:
+RESPONSE_WITHOUT_REPORT_CHARS = 600
+
+
+def _present_turn(full_id: str, result: dict, detail: str = "") -> dict:
+    """Put the session's report line in front of its prose.
+
+    A reply that ends with a report line is returned as `report`; the full text is then
+    left out of shortened results unless `detail` is 'full', and read_session still has it.
+    A reply without one is cut, so that a talkative session cannot fill the reader's context.
+    """
+    report = control.parse_report(str(result.get("response") or ""))
+    if report:
+        result["report"] = report
+        if report.get("mr"):
+            store = model.MetaStore()
+            stored = store.get(full_id)
+            if not stored.get("mr_url"):
+                store.set(full_id, {**stored, "mr_url": report["mr"]})
+    if COMPACT and detail != "full" and isinstance(result.get("response"), str):
+        if report:
+            result.pop("response")
+        elif len(result["response"]) > RESPONSE_WITHOUT_REPORT_CHARS:
+            result["response"] = result["response"][:RESPONSE_WITHOUT_REPORT_CHARS]
+            result["response_cut"] = True
+    return result
+
+
+def _send_message(
+    sid: str, text: str, wait: bool, timeout_s: int, queue: bool, message_id: str, detail: str = ""
+) -> str:
     sid = _resolve_sid(sid, "")
     if not text.strip():
         raise ValueError("text is empty")
@@ -1054,6 +1161,14 @@ def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool, 
     config = control.load_config()
     wait_s, capped = _capped(timeout_s, config)
     client = _get_client()
+    size = model.context_size(raw.get("external_metadata") or {}).get("ctx") or 0
+    idle_for = time.time() - model.epoch(raw.get("updated_at") or "")
+    if status == "idle" and idle_for > int(config["cache_ttl_s"]) and size > int(config["cold_ctx_warn_k"]):
+        capped = {
+            **capped,
+            "note": f"This session was idle past the cache lifetime: the message made it re-read {size}k "
+            "tokens of context. For unrelated work, handoff_session or a new session is cheaper.",
+        }
 
     already = next((i for i, e in enumerate(tail) if message_id and e.get("uuid") == message_id), None)
     if already is not None:
@@ -1089,7 +1204,7 @@ def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool, 
         if not _picked_up(client, full_id, cursor, pickup_s):
             raise _no_worker(full_id, message_id, pickup_s)
         _remember(full_id, {"unanswered_send_at": None, "last_user_at": model._iso(time.time())})
-        return _dumps({"message_id": message_id, "status": "sent", "picked_up": True})
+        return _dumps({"message_id": message_id, "status": "sent", "picked_up": True, **capped})
 
     result = control.wait_for_reply(
         client, full_id, cursor, wait_s, pickup_timeout_s=pickup_s, is_working=lambda: _is_working(full_id)
@@ -1097,7 +1212,8 @@ def _send_message(sid: str, text: str, wait: bool, timeout_s: int, queue: bool, 
     if result.get("no_worker_activity"):
         raise _no_worker(full_id, message_id, pickup_s)
     _remember(full_id, {"unanswered_send_at": None})
-    return _dumps({"message_id": message_id, **_finish_turn("send_message", full_id, result), **capped})
+    turn = _present_turn(full_id, _finish_turn("send_message", full_id, result), detail)
+    return _dumps({"message_id": message_id, **turn, **capped})
 
 
 @mcp.tool()
@@ -1108,32 +1224,22 @@ async def send_message(
     timeout_s: int = 100,
     queue: bool = False,
     message_id: str = "",
+    detail: str = "",
 ) -> str:
-    """Send a message to a session, optionally waiting for its reply.
-
-    The message is prefixed with the sender tag (default '[orchestrator]') so the session and
-    its owner can tell it from the user's own messages. Every call is written to the audit log.
-
-    A message counts as sent only once the session's process reacts to it. If nothing reacts
-    within about 25 s the call returns error 'offline' (with message_id, delivered: true,
-    picked_up: false) instead of 'sent': the process is not running.
+    """Send a message to a session; with wait, return the result of the turn it starts.
 
     Args:
-        sid: The session ID (with or without 'session_' prefix).
-        text: The message.
-        wait: If true, wait until the session finishes its turn, starts waiting for the user
-            (status waiting_permission / waiting_question with 'pending'), or timeout_s passes
-            (status running, timed_out true). A turn that ends while background tasks are still
-            running is not finished. Otherwise return once the message was picked up.
-        timeout_s: How long to wait (default 100). Capped at the configured max_wait_s (110) so
-            the call returns its own result before the bridge cuts it off; a capped call says
-            so in timeout_capped_to. Keep waiting with wait_session.
-        queue: Send even if the session is in the middle of a turn (otherwise error 'busy').
-        message_id: Optional UUID chosen by the caller. A retry with the same message_id is not
-            delivered twice: if the session already has it, the call only waits for the reply.
+        sid: Handle, Jira key or session ID.
+        text: The message. A text starting with '/' is sent as a slash command.
+        wait: Wait for the turn to end and return its result (default false).
+        timeout_s: How long to wait (default 100).
+        queue: Send even if the session is in the middle of a turn (default false: busy error).
+        message_id: A UUID of your own; sending the same one twice sends once.
+        detail: 'full' returns the whole reply; by default a reply ending with a report line
+            comes back as `report` only.
     """
     return await asyncio.to_thread(
-        _errors(_send_message, "send_message"), sid, text, wait, timeout_s, queue, message_id
+        _errors(_send_message, "send_message"), sid, text, wait, timeout_s, queue, message_id, detail
     )
 
 
@@ -1162,7 +1268,7 @@ def _wait_session(sid: str, timeout_s: int, through_permission: bool) -> str:
         # A quiet but attached session is simply between turns or in a long step.
         result.pop("no_worker_activity")
         result["note"] = "No events arrived while waiting; the session's process is attached."
-    return _dumps({**_finish_turn("wait_session", full_id, result), **capped})
+    return _dumps({**_present_turn(full_id, _finish_turn("wait_session", full_id, result)), **capped})
 
 
 @mcp.tool()
@@ -1260,18 +1366,18 @@ def _close_session(sid: str, reason: str) -> dict:
 
 
 @mcp.tool()
-async def close_session(sid: str, reason: str = "") -> str:
-    """Close a session: stop its process, archive it and drop messages it never picked up.
+async def close_session(sid: str | list[str], reason: str = "") -> str:
+    """Close sessions that are idle, offline or in error: stop the process and archive.
 
-    Only an idle, offline or failed session can be closed; for a running or waiting one the
-    call returns error 'busy' (use interrupt_session first). The transcript, worktree and
-    branch are kept, and read_session keeps working. Messages the orchestrator sent that the
-    session never reacted to are returned in dropped_messages.
+    The transcript, worktree and branch stay. Returns the orchestrator messages the session
+    never read as dropped_messages.
 
     Args:
-        sid: The session ID (with or without 'session_' prefix).
-        reason: Why it is closed; written to the audit log.
+        sid: One or several handles, Jira keys or session IDs.
+        reason: Why, for the audit log.
     """
+    if isinstance(sid, list):
+        return await close_sessions(sid, reason)
     return await asyncio.to_thread(
         _errors(lambda s, r: _dumps(_close_session(s, r)), "close_session"), sid, reason
     )
@@ -1301,7 +1407,7 @@ def _full_id(sid: str) -> str:
     return _with_retry(lambda c: c.get_session(resolved)).get("id", resolved)
 
 
-def _wait_any(sids: list[str], timeout_s: int, through_permission: bool) -> str:
+def _wait_any(sids: list[str], timeout_s: int, through_permission: bool, detail: str = "") -> str:
     if not sids:
         raise ValueError("sids is empty")
     wait_s, capped = _capped(timeout_s, control.load_config())
@@ -1319,24 +1425,131 @@ def _wait_any(sids: list[str], timeout_s: int, through_permission: bool) -> str:
     }
     if first is None:
         return _dumps({"sid": None, "timed_out": True, "others": others, **capped})
-    return _dumps({"sid": first, **_finish_turn("wait_any", first, result), "others": others, **capped})
+    turn = _present_turn(first, _finish_turn("wait_any", first, result), detail)
+    return _dumps({"sid": first, **turn, "others": others, **capped})
 
 
 @mcp.tool()
-async def wait_any(sids: list[str], timeout_s: int = 100, through_permission: bool = False) -> str:
-    """Wait for the first of several sessions to end its turn or start waiting for the user.
-
-    Returns that session's sid with the result of its turn, as wait_session would, and
-    'others' with what is known about the rest. A session whose turn is already over is
-    returned at once, so pass only sessions that are working. On timeout sid is null.
+async def wait_any(
+    sids: list[str] | str, timeout_s: int = 100, through_permission: bool = False, detail: str = ""
+) -> str:
+    """Wait for the first of the given sessions to end its turn or start waiting for Peter.
 
     Args:
-        sids: Session IDs to watch.
-        timeout_s: How long to wait (default 100; capped at the configured max_wait_s).
-        through_permission: If true, a session waiting for the user's decision does not end
-            the wait (default false: it is returned, so the user can be told).
+        sids: One or several handles, Jira keys or session IDs.
+        timeout_s: How long to wait (default 100).
+        through_permission: Keep waiting while a session waits for Peter's decision (default false).
+        detail: 'full' returns the whole reply instead of only its report line.
     """
-    return await asyncio.to_thread(_errors(_wait_any), sids, timeout_s, through_permission)
+    sids = [sids] if isinstance(sids, str) else sids
+    return await asyncio.to_thread(_errors(_wait_any), sids, timeout_s, through_permission, detail)
+
+
+TICK_KEPT = 20
+HANDOFF_MACRO = f"/{worker.PLUGIN}:handoff"
+HANDOFF_NOTE_WAIT_S = 90
+
+
+def _mark_cold(session: dict, config: dict) -> dict:
+    """Flag an idle session whose prompt cache has run out: its next turn re-reads everything."""
+    idle_for = time.time() - model.epoch(session.get("last_activity_at") or "")
+    if session.get("status") == "idle" and idle_for > int(config.get("cache_ttl_s") or 3600):
+        session["cold"] = True
+    return session
+
+
+def _local_id(full_id: str) -> str:
+    """The transcript ID of a linked local session, which is what its hooks know it by."""
+    transcript = LinkStore().get(full_id)
+    return Path(transcript).stem if transcript else ""
+
+
+def _tick(since: str) -> str:
+    sessions, _ = _session_objects("local", "")
+    path = state_path("tick.json")
+    try:
+        store = json.loads(path.read_text())
+    except (OSError, ValueError):
+        store = {}
+    snaps = store.get("snaps") if isinstance(store.get("snaps"), dict) else {}
+    last = store.get("last", "")
+    if since and since not in snaps:
+        raise ToolError("not_found", f"Cursor {since} is not kept any more.", "Call tick without since.")
+    before = snaps.get(since or last)
+    baseline = before is None
+    times = store.get("times") if isinstance(store.get("times"), dict) else {}
+    since_at = float(times.get(since or last) or 0)
+
+    handle = wire.HandleStore().handle if COMPACT else (lambda sid: sid)
+    snap: dict = {}
+    done, waiting, errors = [], [], []
+    for s in sessions:
+        sid, status = s["sid"], s["status"]
+        closed = status == "archived"
+        if closed and (baseline or model.epoch(s["last_activity_at"] or "") <= since_at):
+            continue  # closed before the last tick: nothing new can come from it
+        turn = turns.read(_local_id(sid))
+        marker = turn.get("prompt_id") or turn.get("at") or s["last_assistant_at"] or ""
+        cold = bool(s.get("cold"))
+        was = (before or {}).get(sid)
+        if closed:
+            # Closed since the last tick: its last turn is reported once, if it was not seen.
+            if marker and (was is None or was[1] != marker):
+                reply = turn.get("text") or s["last_message_preview"] or ""
+                report = control.parse_report(reply, loose=True)
+                entry = {"sid": sid, "jira": s["meta"]["jira_key"], "closed": True}
+                done.append({**entry, "report": report} if report else {**entry, "preview": reply[-300:]})
+            continue
+        snap[sid] = [status, marker, cold]
+        changed = was is None or was[:2] != [status, marker]
+        if not (changed or (baseline and status != "idle")):
+            continue
+        entry: dict = {"sid": sid, "jira": s["meta"]["jira_key"]}
+        if status == "idle" and not baseline:
+            reply = turn.get("text") or s["last_message_preview"] or ""
+            report = control.parse_report(reply, loose=True)
+            done.append({**entry, "report": report} if report else {**entry, "preview": reply[-300:]})
+        elif status in ("waiting_permission", "waiting_question"):
+            asked = (s["pending"] or {}).get("text") or (turn.get("waiting") or {}).get("text") or ""
+            waiting.append({**entry, "kind": status.removeprefix("waiting_"), "text": asked[:200]})
+        elif status == "error":
+            errors.append({**entry, "text": (s["last_message_preview"] or "")[:200]})
+
+    if not baseline and snap == before and not done:
+        return _dumps({"cursor": since or last})
+    number = int(store.get("n") or 0) + 1
+    cursor = f"t{number}"
+    snaps[cursor] = snap
+    for old in list(snaps)[:-TICK_KEPT]:
+        del snaps[old]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    times = {name: at for name, at in times.items() if name in snaps}
+    times[cursor] = time.time()
+    path.write_text(json.dumps({"n": number, "last": cursor, "snaps": snaps, "times": times}))
+
+    def group(index: int, value) -> list[str]:
+        return sorted(sid for sid, state in snap.items() if state[index] == value)
+
+    def group_before(index: int, value) -> list[str]:
+        return sorted(sid for sid, state in (before or {}).items() if state[index] == value)
+
+    out: dict = {"cursor": cursor, "done": done, "waiting": waiting, "errors": errors}
+    if baseline:
+        out["first"] = True  # nothing to compare with: only what waits, runs or is cold
+    for name, index, value in (("running", 0, "running"), ("cold", 2, True)):
+        if baseline or group(index, value) != group_before(index, value):
+            out[name] = [handle(sid) for sid in group(index, value)]
+    return _dumps({k: v for k, v in out.items() if v not in ([], None)})
+
+
+@mcp.tool()
+async def tick(since: str = "") -> str:
+    """What changed in the open sessions since the last tick; call it on every wake-up.
+
+    Args:
+        since: An earlier cursor, to read again from there.
+    """
+    return await asyncio.to_thread(_errors(_tick), since)
 
 
 def _interrupt_session(sid: str) -> str:
@@ -1376,10 +1589,10 @@ def _interrupt_session(sid: str) -> str:
 
 @mcp.tool()
 async def interrupt_session(sid: str) -> str:
-    """Stop the current turn of a session and report its status afterwards.
+    """Stop the current turn of a session.
 
     Args:
-        sid: The session ID (with or without 'session_' prefix).
+        sid: Handle, Jira key or session ID.
     """
     return await asyncio.to_thread(_errors(_interrupt_session, "interrupt_session"), sid)
 
@@ -1389,9 +1602,24 @@ START_LINK_TRIES = 4
 
 
 def _start_session(
-    cwd: str, prompt: str, title: str, jira_key: str, branch: str, permission_mode: str
+    cwd: str,
+    prompt: str,
+    title: str,
+    jira_key: str,
+    branch: str,
+    permission_mode: str,
+    model_name: str = "",
+    effort: str = "",
 ) -> str:
     config = control.load_config()
+    model_name = model_name or config["default_model"]
+    effort = effort or config["default_effort"]
+    if model_name not in config["models"] or effort not in config["efforts"]:
+        raise ToolError(
+            "invalid_argument",
+            f"model must be one of {config['models']} and effort one of {config['efforts']}",
+            "Leave them out for the defaults.",
+        )
     if not prompt.strip():
         raise ValueError("prompt is empty")
     if permission_mode not in control.permission_modes(config):
@@ -1436,7 +1664,17 @@ def _start_session(
     prompt = (
         f"Scratch directory for temporary files and scripts (use it instead of /tmp): {scratch}\n\n{prompt}"
     )
-    command = control.start_command(config, prompt, title, permission_mode)
+    worker_flags = None
+    if config.get("worker_setup"):
+        # The standing rules already say what the scratch directory is for.
+        prompt = prompt.replace(
+            "Scratch directory for temporary files and scripts (use it instead of /tmp):",
+            "Scratch directory:",
+            1,
+        )
+        worker.ensure(config)
+        worker_flags = worker.start_flags(config, model_name, effort)
+    command = control.start_command(config, prompt, title, permission_mode, worker_flags)
     started_at = time.time()
     try:
         done = control.launch(command, path)
@@ -1466,6 +1704,8 @@ def _start_session(
             "It probably runs without Remote Control. Check 'claude agents' on the Mac.",
         )
     stored = {"started_by": control.STARTED_BY, "scratch": str(scratch)}
+    if worker_flags:
+        stored.update(model=model_name, effort=effort)
     bg_id = control.background_id(f"{done.stdout}\n{done.stderr}")
     if bg_id:
         stored["bg_id"] = bg_id  # what `claude stop` needs when the session is closed
@@ -1494,7 +1734,103 @@ def _start_session(
         )
     out = model.build(found, start, stored)
     out["permission_mode"] = out["permission_mode"] or permission_mode
+    if worker_flags:
+        differs = _not_applied(found["id"], model_name, effort, permission_mode)
+        if differs:
+            out["not_applied"] = differs  # the session runs with these instead of what was asked
+            model.audit("start_session", found["id"], "", f"not_applied: {differs}")
     return _dumps(out)
+
+
+def _not_applied(full_id: str, model_name: str, effort: str, permission_mode: str) -> dict:
+    """Compare the session's init event with what it was started with; {} if it cannot be read."""
+    is_init = lambda e: e.get("type") == "system" and e.get("subtype") == "init"  # noqa: E731
+    try:
+        events, _ = _tail(full_id, want=is_init, n=1, budget_s=8.0)
+    except Exception:
+        return {}
+    init = next((e for e in reversed(events) if is_init(e)), None)
+    return control.not_applied(init, model_name, effort, permission_mode) if init else {}
+
+
+def _handoff_session(sid: str, prompt: str, model_name: str, effort: str, note: bool) -> str:
+    if not prompt.strip():
+        raise ValueError("prompt is empty")
+    full_id = _resolve_sid(sid, "")
+    raw = _with_retry(lambda c: c.get_session(full_id))
+    full_id = raw.get("id", full_id)
+    local = _with_retry(lambda c: local_info(c, full_id, LinkStore(), CursorStore()))
+    stored = model.MetaStore().get(full_id)
+    old = model.build(raw, local, stored)
+    cwd = old["worktree"] or old["cwd"]
+    if not cwd:
+        raise ToolError(
+            "not_found", "The directory this session works in is not known.", "Use start_session instead."
+        )
+    config = control.load_config()
+    note_file = ""
+    if note:
+        asked = json.loads(
+            _send_message(full_id, HANDOFF_MACRO, True, HANDOFF_NOTE_WAIT_S, False, "", "full")
+        )
+        report = asked.get("report") or {}
+        note_file = str(report.get("file") or "")
+        if report.get("state") != "done" or not note_file:
+            raise ToolError(
+                "handoff_failed",
+                f"The session did not report a handoff note (status {asked.get('status')}).",
+                "It is still open. Read it, or call again with note: false and the context in the prompt.",
+            )
+        lead = f"You continue the work of an earlier session. Read its handoff note first: {note_file}"
+        prompt = f"{lead}\n\n{prompt}"
+    closed = _close_session(full_id, "handed off to a new session")
+    mode = old["permission_mode"] if old["permission_mode"] in control.permission_modes(config) else "default"
+    try:
+        started = json.loads(
+            _start_session(
+                cwd,
+                prompt,
+                old["title"],
+                old["meta"]["jira_key"] or "",
+                "",
+                mode,
+                model_name or stored.get("model") or "",
+                effort or stored.get("effort") or "",
+            )
+        )
+    except ToolError as e:
+        raise ToolError(
+            e.code,
+            f"The old session is closed but the new one did not start: {e.message}",
+            f"Start it with start_session in {cwd}." + (f" Handoff note: {note_file}" if note_file else ""),
+        ) from e
+    handle = wire.HandleStore().handle if COMPACT else (lambda value: value)
+    out = {**started, "replaced": handle(full_id), "note_file": note_file}
+    if closed.get("dropped_messages"):
+        out["dropped_messages"] = closed["dropped_messages"]
+    model.audit(
+        "handoff_session",
+        full_id,
+        f"note={bool(note_file)}",
+        f"new={started.get('sid') or started.get('id')}",
+    )
+    return _dumps(out)
+
+
+@mcp.tool()
+async def handoff_session(sid: str, prompt: str, model: str = "", effort: str = "", note: bool = True) -> str:
+    """Close a session and start a fresh one in its directory: clears context, can change model.
+
+    Args:
+        sid: The idle session to replace.
+        prompt: The task for the new session.
+        model: Default: the old session's.
+        effort: Default: the old session's.
+        note: Have the old session write a handoff note for the new one first (default true).
+    """
+    return await asyncio.to_thread(
+        _errors(_handoff_session, "handoff_session"), sid, prompt, model, effort, note
+    )
 
 
 @mcp.tool()
@@ -1505,23 +1841,129 @@ async def start_session(
     jira_key: str = "",
     branch: str = "",
     permission_mode: str = "default",
+    model: str = "",
+    effort: str = "",
 ) -> str:
-    """Start a new background Claude Code session in an allowed directory and return it.
-
-    The session runs as a Claude Code background agent with Remote Control. Before it edits
-    files, Claude Code moves a background session into its own git worktree.
+    """Start a background Claude Code session with Remote Control in an allowed directory.
 
     Args:
-        cwd: Working directory; must be one of the allowed directories or below one.
-        prompt: The task. It is prefixed with the sender tag.
-        title: Session title (default: the jira_key).
-        jira_key: Issue key stored in the session's meta.
-        branch: Git branch the session is told to work on.
-        permission_mode: default, acceptEdits or plan ('auto' only if enabled in the config).
+        cwd: Directory to start in; must be at or below an allowed directory.
+        prompt: The first message.
+        title: Session name.
+        jira_key: Issue key to record.
+        branch: Git branch the session should work on.
+        permission_mode: 'default', 'acceptEdits', 'plan', or 'auto' if enabled in the configuration.
+        model: haiku, sonnet, opus (default) or fable. Cannot be changed after the start.
+        effort: low, medium (default), high or xhigh. Cannot be changed after the start.
     """
     return await asyncio.to_thread(
-        _errors(_start_session, "start_session"), cwd, prompt, title, jira_key, branch, permission_mode
+        _errors(_start_session, "start_session"),
+        cwd,
+        prompt,
+        title,
+        jira_key,
+        branch,
+        permission_mode,
+        model,
+        effort,
     )
+
+
+GUIDE = """cc-tap guide (read once per conversation).
+
+IDs: every tool takes `sid` as a handle (s7), a Jira key (PC-1001, if exactly one open
+session works on it) or the full session ID. Results name sessions by handle in `id`.
+Results are shortened: empty and default fields are left out (no `pending` = nothing
+pending, no `worker_alive` = as the status implies), paths start at ~ or at the repo (./x),
+times are UTC to the minute, lists come as {cols, rows}; a column appears only when some
+row has a value for it.
+
+Statuses: running, idle, waiting_question, waiting_permission (both wait for Peter),
+error, offline (no process: Peter must resume it), archived (closed).
+
+Tables: board (key `board`) has one row per open session: jira, stage (what set_meta
+stored), status, title (cut at 40 characters, marked with …), id, and when they apply
+pending (what the session waits for), mr, bypass (runs without permission prompts).
+list_sessions has the same plus repo, branch and last (time of the last activity); its
+`fields` argument picks columns, e.g. ["id","status","mr","model","effort","preview"].
+get_session gives everything about one session: model, meta.model and meta.effort (what it
+was started with; empty for sessions not started through cc-tap), context_usage, report.
+
+Daily loop: tick on every wake-up; board only for a full overview; send_message with
+wait=true to give work and get the turn's result; wait_any to wait for sessions working
+(through_permission=true keeps waiting while one waits for Peter); read_session for what a
+session said (since_event_id for only the new part). Do not poll with list_sessions.
+
+tick remembers where you were: pass nothing. It returns done (turns that ended; only the
+latest turn of each session; closed: true if the session was closed meanwhile), waiting,
+errors, and running / cold only when those sets changed; only the cursor when nothing
+changed. cold = idle longer than the cache lifetime (1 h): the next message to that session
+re-reads its whole context at full price, so close it or hand its work to a new session
+unless the context is still needed. `since` takes one of the last 20 cursors.
+
+Waiting for Peter: a session in waiting_permission or waiting_question stays there until
+Peter answers in Claude Code. interrupt_session does not clear it and cc-tap cannot answer
+it: tell Peter which session and what it asks, then wait_any with through_permission=true.
+
+Turn results: status idle does not mean the request was carried out. Check tools_blocked
+and permission_denied; with empty tools_used read the response. After a blocked or denied
+command do not ask for it again another way: tell Peter.
+
+Reports: a worker session ends its turn with the line `R: STATE | key=value | sentence`.
+send_message, wait_any and get_session return it parsed as `report` {state, text, and any
+of mr, branch, pipeline, qa, stg, file, next}; state is done, partial, blocked, need_peter
+or failed; text can be missing. When there is a report the prose is left out: pass
+detail='full' to send_message or wait_any, or use read_session, to see it. A reply without
+a report line comes back as `response`, cut at 600 characters (response_cut).
+
+Starting: start_session(cwd, prompt, title, model, effort, ...) works only in these
+directories and below: {dirs}. Model and effort cannot be changed later: haiku/low for
+reads, status checks and QA deploys; sonnet/medium for review fixes and small changes from
+a finished spec; opus/medium (default) for implementation; fable/high for specs, analysis
+and hard defects. Efforts: low, medium, high, xhigh.
+
+Macros: a message starting with '/' is sent without the sender tag, so a worker's skill
+can be called by name: /cc-tap-worker:<name> <arguments>. Available: {macros}.
+Built-in commands (/compact, /clear, /model, /effort) do not run when sent this way.
+
+Standing rules (merge, production, scratch files) are in every worker's instructions
+already; do not repeat them in messages. Write to sessions in English; write to Peter in
+his language.
+
+Limits that hold whatever you send: production deploys and merges are Peter's; cc-tap has
+no tool to approve a permission prompt.
+
+Context: `ctx` is a session's context in thousands of tokens and `ctx_pct` its share of the
+window; worker sessions compact themselves at 200k, so their window reads 200k. `cold` marks
+an idle session past the cache lifetime. handoff_session(sid, prompt, model, effort, note) closes a session
+and starts a fresh one in the same directory: after a ticket is done and the next one is
+unrelated use note=false; to continue long work with a clean context keep note=true (the
+old session writes a handoff note first). It is also the only way to change model or effort.
+
+Ending work: close_session for idle, offline or error sessions (interrupt_session first if
+one is running). It returns the messages the session never read in dropped_messages.
+"""
+
+DEBUG_TOOLS = ("list_sessions_raw", "get_session_events", "probe_events")
+# Kept as functions, no longer offered: close_session and wait_any take one ID or several.
+MERGED_TOOLS = ("close_sessions", "wait_session")
+
+
+def hidden_tools(config: dict) -> list[str]:
+    """Tools left out of what the server offers, to keep its description short."""
+    hidden = list(MERGED_TOOLS)
+    if not config.get("debug_tools"):
+        hidden += DEBUG_TOOLS
+    return hidden
+
+
+@mcp.tool()
+def guide() -> str:
+    """How to use these tools; read once per conversation."""
+    config = control.load_config()
+    macros = ", ".join(sorted(worker.macro_names())) or "none installed"
+    dirs = ", ".join(str(d) for d in config.get("allowed_dirs", []))
+    return GUIDE.replace("{dirs}", dirs).replace("{macros}", macros)
 
 
 def main():
@@ -1532,8 +1974,28 @@ def main():
         default="stdio",
         help="MCP transport",
     )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=["setup"],
+        help="setup: write the worker set-up (settings, reply style, macros) and exit",
+    )
     args = parser.parse_args()
 
+    global COMPACT
+    config = control.load_config()
+    if args.command == "setup":
+        changed = worker.build(config)
+        print(f"worker set-up in {worker.worker_dir()}")
+        for name in changed:
+            print(f"  wrote {name}")
+        print(f"standing rules: {worker.rules_path()}")
+        print(f"macros: {worker.macros_dir()} ({len(worker._macros())} found)")
+        return
+    COMPACT = bool(config.get("compact_results"))
+    remove = getattr(mcp, "remove_tool", None)  # absent in older versions of the MCP library
+    for name in hidden_tools(config) if remove else []:
+        remove(name)
     mcp.run(transport=args.transport)
 
 

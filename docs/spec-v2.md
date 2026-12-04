@@ -2,6 +2,8 @@
 
 Wersja z 2.12.2026, po testach przez mostek `remote-devices`. Opisuje stan gałęzi `claude/serene-turing-578q3a`. Zastępuje wersję roboczą z tego samego dnia; różnice względem niej zbiera sekcja "Zmiany względem wersji roboczej".
 
+Od 4.12.2026 gałąź `main` zawiera też zmiany v3 (oszczędność tokenów w komunikacji orkiestrator-sesja). Opisuje je `docs/spec-v3.md`; to, co zmieniają w tym dokumencie, zbiera sekcja "Zmiany v3". Gdzie oba dokumenty się różnią, obowiązuje v3.
+
 ## Cel i zakres
 
 cc-tap v2 pozwala jednemu asystentowi (Claude w aplikacji, dalej: orkiestrator) prowadzić kilka równoległych sesji Claude Code z jednego miejsca.
@@ -378,6 +380,27 @@ Notatka z 2.12.2026 po przeprowadzeniu dwóch zgłoszeń od analizy do scalonego
 | 11 | pusty `last_message_preview` dla sesji orkiestratora | zapasowy podgląd z ostatniej wiadomości sesji | przez mostek: podgląd i `last_assistant_at` wypełnione dla PC-1001 |
 | 12 | orkiestrator odpytuje sesje pojedynczo | `wait_any` | przez mostek |
 
+## Zmiany v3
+
+Scalone do `main` 4.12.2026. Pełny opis i uzasadnienia: `docs/spec-v3.md`. Zabezpieczenia (strażnik, reguły w ustawieniach, brak narzędzia do zatwierdzania zgód, produkcja i scalanie tylko dla Petera) pozostają bez zmian.
+
+| Temat | v2 (ten dokument) | v3 |
+| --- | --- | --- |
+| identyfikator sesji w wynikach | `sid` z pełnym ID | pole `id` z uchwytem (`s7`); każde narzędzie przyjmuje w `sid` uchwyt, klucz Jiry albo pełne ID |
+| kształt wyników | pełne obiekty JSON | puste i domyślne pola pominięte, ścieżki od `~`, czasy do minuty, listy jako `{cols, rows}`; wyłącznik `compact_results` |
+| lista narzędzi | 15 narzędzi | 13: doszły `guide`, `tick`, `handoff_session`; `wait_session` i `close_sessions` weszły w `wait_any` i `close_session` (jeden identyfikator albo lista); narzędzia diagnostyczne ukryte, przywraca je `debug_tools: true` |
+| `board` | `rows[]` | tabela pod kluczem `board` |
+| wynik tury | `response` z pełnym tekstem | `report` z linii `R: STATE \| klucz=wartość \| zdanie`; `response` tylko z `detail: "full"` albo gdy sesja nie podała raportu (ucięte do 600 znaków) |
+| przegląd zmian | odpytywanie `board` i `wait_any` | `tick`: tylko to, co zmieniło się od poprzedniego wywołania |
+| start sesji | `--settings` z plikiem strażnika | katalog `~/.cc-tap/worker/` budowany przez `cc_tap setup`: ustawienia, wtyczka ze stylem odpowiedzi i makrami, pusta konfiguracja MCP; parametry `model` i `effort`; `not_applied`, gdy sesja ruszyła z innymi wartościami |
+| zasady stałe | powtarzane w wiadomościach | `~/.cc-tap/rules.md`, dołączane raz do stylu odpowiedzi |
+| powtarzalne procedury | pełny tekst w każdej wiadomości | makra w `~/.cc-tap/macros/`, wywoływane przez `/cc-tap-worker:<nazwa>` |
+| hooki sesji | `PreToolUse`, `UserPromptSubmit` | dodatkowo `Stop` i `Notification`, które zapisują koniec tury i oczekiwanie na zgodę w `~/.cc-tap/turns/` |
+| kontekst sesji | `context_usage` w `get_session` | `ctx`, `ctx_pct`, `cold` w obiekcie sesji; kompakcja sesji roboczych przy 200 tys. tokenów; `worker_memory_excludes` wyłącza wskazane pliki pamięci; `handoff_session` zastępuje sesję świeżą |
+| język | bez ustaleń | wiadomości orkiestrator-sesja i raporty po angielsku; artefakty w języku projektu |
+
+Nowe klucze konfiguracji: `compact_results`, `debug_tools`, `worker_setup`, `models`, `efforts`, `default_model`, `default_effort`, `subagent_model`, `cache_ttl_s`, `cold_ctx_warn_k`, `worker_memory_excludes`, `worker_compact_window`.
+
 ## Do zrobienia
 
 | Co | Kto | Uwagi |
@@ -386,7 +409,9 @@ Notatka z 2.12.2026 po przeprowadzeniu dwóch zgłoszeń od analizy do scalonego
 | osobny token GitLaba dla sesji i chronione środowisko produkcyjne | Peter | jedyna twarda granica dla produkcji |
 | test hooka na prawdziwym pipeline | Peter i orkiestrator | w sesji pracującej na komponencie z GitLaba |
 | sprawdzenie `close_session` przez mostek | Peter i orkiestrator | w szczególności czy API przyjmuje archiwizację i czy porzucona wiadomość nie wykona się po `claude --resume` |
-| zamknięcie sesji testowych i sesji po nocy 3/4 grudnia | orkiestrator | przez `close_sessions` |
+| zamknięcie sesji testowych i sesji po nocy 3/4 grudnia | orkiestrator | przez `close_session` z listą |
+| przejście `wait_any` na pliki hooka `Stop` | do decyzji po pomiarze | patrz spec-v3, A8 |
+| nagłówki `paths:` w regułach `.claude/rules/` repozytoriów | Peter | zmniejsza kontekst startowy wszystkich sesji, nie tylko roboczych |
 
 ## Zmiany względem wersji roboczej
 

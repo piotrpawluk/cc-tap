@@ -34,6 +34,27 @@ DEFAULT_CONFIG = {
     "pickup_timeout_s": 25,
     # Pass --remote-control to started sessions; without Remote Control cc-tap cannot see them.
     "start_with_remote_control": True,
+    # Results shortened for a reading model (handles, no empty fields, tables). See wire.py.
+    "compact_results": True,
+    # Offer the diagnostic tools too (list_sessions_raw, get_session_events, probe_events).
+    "debug_tools": False,
+    # Start sessions with the generated worker set-up (settings, reply style, macros, MCP
+    # servers) from the worker directory; off, only session_settings_file is passed.
+    "worker_setup": True,
+    # The two knobs of start_session, and what they may be set to.
+    "models": ["haiku", "sonnet", "opus", "fable"],
+    "efforts": ["low", "medium", "high", "xhigh"],
+    "default_model": "opus",
+    "default_effort": "medium",
+    "subagent_model": "haiku",
+    # How long the prompt cache of an idle session lasts; after that its next turn is costly.
+    "cache_ttl_s": 3600,
+    # A message to an idle session past that lifetime gets a note when its context is larger.
+    "cold_ctx_warn_k": 60,
+    # Memory files (CLAUDE.md, rules) worker sessions do not load: paths or globs, ~ allowed.
+    "worker_memory_excludes": [],
+    # Above this many tokens a worker session compacts its context; 0 leaves Claude Code's default.
+    "worker_compact_window": 200000,
 }
 # bypassPermissions and dontAsk are deliberately not offered.
 PERMISSION_MODES = ("default", "acceptEdits", "plan")
@@ -554,16 +575,85 @@ def current_turn(events: list[dict]) -> list[dict]:
     return events
 
 
-def start_command(config: dict, prompt: str, title: str, permission_mode: str) -> list[str]:
-    """The command that starts a background Claude Code session with Remote Control."""
+def start_command(
+    config: dict, prompt: str, title: str, permission_mode: str, worker_flags: list[str] | None = None
+) -> list[str]:
+    """The command that starts a background Claude Code session with Remote Control.
+
+    `worker_flags` are the flags of the generated worker set-up (model, effort, settings,
+    plugin, MCP servers); without them only the configured settings file is passed.
+    """
     command = [config["claude_bin"], "--bg", "--name", title]
     if config.get("start_with_remote_control"):
         command += ["--remote-control", title]
     command += ["--permission-mode", permission_mode]
     settings = os.path.expanduser(str(config.get("session_settings_file") or ""))
-    if settings:
+    if worker_flags:
+        command += worker_flags
+    elif settings:
         command += ["--settings", settings]
     return [*command, "--", tagged(config, prompt)]
+
+
+REPORT_STATES = ("done", "partial", "blocked", "need_peter", "failed")
+_REPORT_KEY_RE = re.compile(r"^([a-z_]{1,12})=(.+)$", re.DOTALL)
+_REPORT_IN_TEXT_RE = re.compile(
+    r"(?<!\S)(R: (?:done|partial|blocked|need_peter|failed)(?: \| .*|$))", re.DOTALL
+)
+
+
+def parse_report(text: str, loose: bool = False) -> dict | None:
+    """The report line a worker session ends its turn with, as {state, <keys>, text}.
+
+    The line is the last non-empty line of the reply: `R: STATE | key=value | ... | sentence`;
+    the sentence is whatever is not a key, in any position.
+    Returns None if the reply does not end with such a line or names an unknown state.
+    `loose` also finds the line at the end of a text whose line breaks were removed.
+    """
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    line = lines[-1]
+    if not line.startswith("R:"):
+        # A preview has its line breaks squeezed out, so the report line follows the prose.
+        found = _REPORT_IN_TEXT_RE.findall(line) if loose else []
+        if not found:
+            return None
+        line = found[-1]
+    parts = [part.strip() for part in line[2:].split(" | ")]
+    if not parts or parts[0] not in REPORT_STATES:
+        return None
+    report: dict = {"state": parts[0]}
+    prose = []
+    for part in parts[1:]:
+        pair = _REPORT_KEY_RE.match(part)
+        if pair and pair.group(1) not in ("state", "text"):
+            report[pair.group(1)] = pair.group(2).strip()
+        elif part:
+            prose.append(part)  # the sentence, wherever the session put it
+    if prose:
+        report["text"] = " | ".join(prose)
+    return report
+
+
+def not_applied(init: dict, model: str, effort: str, permission_mode: str) -> dict:
+    """What a started session runs with where that differs from what was asked for.
+
+    `init` is the session's init event. A model is asked for by its short name and reported
+    by its full ID, so the short name only has to occur in it. Values the event does not
+    state are not compared.
+    """
+    out = {}
+    seen_model = str(init.get("model") or "")
+    if seen_model and model.lower() not in seen_model.lower():
+        out["model"] = seen_model
+    seen_effort = str(init.get("effort") or "")
+    if seen_effort and seen_effort != effort:
+        out["effort"] = seen_effort
+    seen_mode = str(init.get("permissionMode") or "")
+    if seen_mode and seen_mode != permission_mode:
+        out["permission_mode"] = seen_mode
+    return out
 
 
 def launch(command: list[str], cwd: str) -> subprocess.CompletedProcess:

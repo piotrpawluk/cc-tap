@@ -64,14 +64,22 @@ Add to `claude_desktop_config.json`:
 | `set_meta` | Set `jira_key`, `stage`, `mr_url` of a session (stored locally, audited) |
 | `read_session` | Conversation as JSON events (`event_id`, `role`, `text`, `ts`); `since_event_id` follows a session incrementally, `before` reaches older parts, `roles` selects user/assistant/tool/interrupted/error, `max_chars` bounds the size |
 | `send_message` | Send a message; with `wait` returns the reply, or `waiting_permission` / `waiting_question` with `pending`. Refuses a running session unless `queue` is set |
-| `wait_session` | Wait for the current turn to end without sending anything; reports denied requests and blocked tool calls |
-| `wait_any` | Wait for the first of several sessions to end its turn or start waiting for the user |
+| `wait_any` | Wait for the first of one or several sessions to end its turn or start waiting for the user |
+| `tick` | What changed in the open sessions since the last call: ended turns with their report, sessions waiting for the user, errors |
 | `interrupt_session` | Ask a session to stop its current turn (experimental) |
-| `close_session`, `close_sessions` | Stop an idle, offline or failed session's process, archive it, and drop messages it never picked up |
+| `close_session` | Stop an idle, offline or failed session's process (one or several), archive it, and drop messages it never picked up |
+| `handoff_session` | Close a session and start a fresh one in the same directory, optionally after a handoff note |
+| `guide` | How to use the tools, for the orchestrating model |
 | `start_session` | Start a background Claude Code session with Remote Control in an allowed directory |
-| `get_session_events`, `list_sessions_raw`, `probe_events` | Diagnostics: raw events and raw API objects |
+| `get_session_events`, `list_sessions_raw`, `probe_events` | Diagnostics: raw events and raw API objects; offered only with `debug_tools: true` |
 
-The session ID parameter is `sid`. Recognisable secrets in results are masked as `***REDACTED***`;
+The session ID parameter is `sid`; it takes a short handle (`s7`), a Jira key or the full ID.
+Results are shortened for a reading model (handles, no empty fields, tables as `cols`/`rows`);
+`compact_results: false` in the configuration returns the full objects.
+
+Worker sessions are started with a generated set-up (`cc_tap setup`, in `~/.cc-tap/worker/`):
+the guard's settings, a terse reply style ending in a report line, the user's standing rules
+(`~/.cc-tap/rules.md`) and macros (`~/.cc-tap/macros/`), and no MCP servers. See `docs/spec-v3.md`. Recognisable secrets in results are masked as `***REDACTED***`;
 this is pattern matching, not a guarantee.
 
 Working directory and branch of a local session come from Claude Code's transcript in
