@@ -652,3 +652,12 @@ def test_start_command_with_worker_flags_replaces_the_settings_file():
 def test_parse_report_takes_the_sentence_from_any_position():
     report = control.parse_report("R: blocked | Refused to run it | next=Peter approves an exception")
     assert report == {"state": "blocked", "text": "Refused to run it", "next": "Peter approves an exception"}
+
+
+def test_not_applied_names_only_what_differs():
+    init = {"model": "claude-haiku-5-5", "effort": "medium", "permissionMode": "default"}
+    assert control.not_applied(init, "haiku", "low", "default") == {"effort": "medium"}
+    assert control.not_applied({"model": "claude-opus-5-5"}, "haiku", "low", "default") == {
+        "model": "claude-opus-5-5"
+    }
+    assert control.not_applied({}, "haiku", "low", "default") == {}

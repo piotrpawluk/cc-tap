@@ -47,6 +47,8 @@ DEFAULT_CONFIG = {
     "default_model": "opus",
     "default_effort": "medium",
     "subagent_model": "haiku",
+    # How long the prompt cache of an idle session lasts; after that its next turn is costly.
+    "cache_ttl_s": 3600,
 }
 # bypassPermissions and dontAsk are deliberately not offered.
 PERMISSION_MODES = ("default", "acceptEdits", "plan")
@@ -615,6 +617,26 @@ def parse_report(text: str) -> dict | None:
     if prose:
         report["text"] = " | ".join(prose)
     return report
+
+
+def not_applied(init: dict, model: str, effort: str, permission_mode: str) -> dict:
+    """What a started session runs with where that differs from what was asked for.
+
+    `init` is the session's init event. A model is asked for by its short name and reported
+    by its full ID, so the short name only has to occur in it. Values the event does not
+    state are not compared.
+    """
+    out = {}
+    seen_model = str(init.get("model") or "")
+    if seen_model and model.lower() not in seen_model.lower():
+        out["model"] = seen_model
+    seen_effort = str(init.get("effort") or "")
+    if seen_effort and seen_effort != effort:
+        out["effort"] = seen_effort
+    seen_mode = str(init.get("permissionMode") or "")
+    if seen_mode and seen_mode != permission_mode:
+        out["permission_mode"] = seen_mode
+    return out
 
 
 def launch(command: list[str], cwd: str) -> subprocess.CompletedProcess:

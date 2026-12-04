@@ -66,6 +66,9 @@ Kontrakt wymusza styl odpowiedzi z części B. cc-tap nie zmusza sesji do popraw
 - `done`: sesje, które skończyły turę; `waiting`: czekające na Petera; `errors`: tury zakończone błędem lub blokadą hooka; `running`: tylko uchwyty; `cold`: sesje bezczynne dłużej niż czas życia cache.
 - Puste listy są pomijane. Gdy nic się nie zmieniło, wynik to `{"cursor":"t42"}`.
 - cc-tap pamięta ostatni kursor w `~/.cc-tap/tick.json`. `since` pozwala powtórzyć odczyt od wcześniejszego kursora.
+- Pierwsze wywołanie nie ma z czym porównać: zwraca `first: true` oraz tylko `waiting`, `errors`, `running` i `cold`. `running` i `cold` pojawiają się potem tylko wtedy, gdy ich skład się zmienił.
+- Treść `report` w `done` pochodzi z pliku zapisanego przez hook `Stop` (A8); gdy go nie ma, z podglądu ostatniej wiadomości. Sesja bez linii raportu dostaje `preview` (ostatnie 300 znaków).
+- cc-tap trzyma sześć ostatnich kursorów.
 - `board` zostaje do pełnego przeglądu na żądanie Petera.
 
 ### A4. Odchudzenie wyników
@@ -131,7 +134,7 @@ Sprawdzone w sesji w tle (sprawdzenie 6): hook odpala się po każdej turze i do
 
 - Hook `Stop` (ten sam program `cc_tap_guard`) zapisuje do `~/.cc-tap/turns/<identyfikator transkryptu>.json`: czas, `prompt_id`, `last_assistant_message` (po maskowaniu sekretów) i listę zadań w tle.
 - Hook `Notification` z dopasowaniem `permission_prompt` zapisuje tam znacznik oczekiwania na zgodę.
-- `wait_any` i `tick` najpierw sprawdzają te pliki, a zdarzenia z API czytają tylko dla sesji bez hooka albo dla szczegółów (narzędzia, blokady).
+- `tick` bierze z tych plików odpowiedź kończącą turę i znacznik tury. `wait_any` nadal czyta zdarzenia z API (potrzebuje z nich narzędzi i blokad); przejście na pliki jest odłożone do czasu, gdy pomiar pokaże, że warto.
 - Hook niczego nie blokuje i nie wypisuje nic do sesji. Jego błąd nie wpływa na sesję.
 - Tura zakończona wywołaniem narzędzia nie odpala hooka `Stop`, więc brak pliku nie znaczy, że tura trwa: po `stop_hook_grace_s` (domyślnie 20 s) bez nowych zdarzeń cc-tap sprawdza sesję w API.
 
@@ -171,7 +174,7 @@ claude --bg --name T --remote-control T --permission-mode M \
   --strict-mcp-config --mcp-config ~/.cc-tap/worker/mcp.json -- "<prompt>"
 ```
 
-Do zrobienia: po starcie cc-tap czyta zdarzenie `init` sesji, które podaje `model`, `effort` i `permissionMode`, i porównuje je z tym, o co prosił. Rozbieżność trafia do wyniku `start_session` jako `not_applied` i do audytu. Pole `output_style` niczego nie dowodzi: powtarza wpisaną nazwę także wtedy, gdy styl nie został zastosowany.
+Po starcie cc-tap czyta zdarzenie `init` sesji, które podaje `model`, `effort` i `permissionMode`, i porównuje je z tym, o co prosił. Rozbieżność trafia do wyniku `start_session` jako `not_applied` i do audytu. Pole `output_style` niczego nie dowodzi: powtarza wpisaną nazwę także wtedy, gdy styl nie został zastosowany.
 
 ### B2. Ustawienia sesji
 
@@ -243,8 +246,8 @@ Dodatkowo: krótki identyfikator sesji w tle to pierwsze 8 znaków identyfikator
 1. Sprawdzenia przez mostek. Zrobione.
 2. A5, A1, A4: kształt wyników i narzędzi. Zrobione na gałęzi, do sprawdzenia przez mostek.
 3. B1-B3 i A2: `cc_tap setup`, styl odpowiedzi, zasady stałe, raport `R:`. Zrobione na gałęzi, do sprawdzenia przez mostek.
-4. A6: `model` i `effort` w `start_session`. Zrobione na gałęzi; porównanie ze zdarzeniem `init` jeszcze nie.
-5. A8 i A3: hook `Stop` i `tick`.
+4. A6: `model` i `effort` w `start_session`, porównanie ze zdarzeniem `init` (`not_applied`). Zrobione na gałęzi.
+5. A8 i A3: hooki `Stop` i `Notification`, `tick`. Zrobione na gałęzi, do sprawdzenia przez mostek.
 6. A7 i B4: `ctx`, `cold`, `handoff_session`, wgranie makr.
 7. Aktualizacja `spec-v2.md` do stanu po scaleniu i synchronizacja kopii w Claude Docs.
 

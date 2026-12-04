@@ -88,6 +88,10 @@ def guard_command() -> str:
 def settings(config: dict, command: str) -> dict:
     """The guard's rules and hooks plus what makes a session cheap to run and to read."""
     out = guard.settings(config, command)
+    # The session's own hooks tell cc-tap when a turn ends and when it waits for approval.
+    hook = {"type": "command", "command": command, "timeout": 10}
+    out["hooks"]["Stop"] = [{"hooks": [hook]}]
+    out["hooks"]["Notification"] = [{"matcher": "permission_prompt", "hooks": [hook]}]
     out["outputStyle"] = OUTPUT_STYLE
     out["autoMemoryEnabled"] = False
     out["promptSuggestionEnabled"] = False

@@ -18,13 +18,13 @@ from pathlib import Path
 import requests as req_lib
 from mcp.server.fastmcp import FastMCP
 
-from cc_tap import control, model, wire, worker
+from cc_tap import control, model, turns, wire, worker
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
 from cc_tap.guard import scratch_root
 from cc_tap.local import LinkStore, git_info, link_many, local_info, read_local_info
 from cc_tap.redact import redact, redact_text
-from cc_tap.tail import CursorStore, extend_back, read_tail
+from cc_tap.tail import CursorStore, extend_back, read_tail, state_path
 
 logger = logging.getLogger(__name__)
 
@@ -1429,6 +1429,96 @@ async def wait_any(
     return await asyncio.to_thread(_errors(_wait_any), sids, timeout_s, through_permission, detail)
 
 
+TICK_KEPT = 6
+
+
+def _local_id(full_id: str) -> str:
+    """The transcript ID of a linked local session, which is what its hooks know it by."""
+    transcript = LinkStore().get(full_id)
+    return Path(transcript).stem if transcript else ""
+
+
+def _tick(since: str) -> str:
+    config = control.load_config()
+    sessions, _ = _session_objects("local", "")
+    sessions = [s for s in sessions if s["status"] != "archived"]
+    path = state_path("tick.json")
+    try:
+        store = json.loads(path.read_text())
+    except (OSError, ValueError):
+        store = {}
+    snaps = store.get("snaps") if isinstance(store.get("snaps"), dict) else {}
+    last = store.get("last", "")
+    if since and since not in snaps:
+        raise ToolError("not_found", f"Cursor {since} is not kept any more.", "Call tick without since.")
+    before = snaps.get(since or last)
+    baseline = before is None
+
+    now = time.time()
+    handle = wire.HandleStore().handle if COMPACT else (lambda sid: sid)
+    snap: dict = {}
+    done, waiting, errors = [], [], []
+    for s in sessions:
+        sid, status = s["sid"], s["status"]
+        turn = turns.read(_local_id(sid))
+        marker = turn.get("prompt_id") or turn.get("at") or s["last_assistant_at"] or ""
+        idle_for = now - model.epoch(s["last_activity_at"] or "")
+        cold = status == "idle" and idle_for > int(config.get("cache_ttl_s") or 3600)
+        snap[sid] = [status, marker, cold]
+        was = (before or {}).get(sid)
+        changed = was is None or was[:2] != [status, marker]
+        if not (changed or (baseline and status != "idle")):
+            continue
+        entry: dict = {"sid": sid, "jira": s["meta"]["jira_key"]}
+        if status == "idle" and not baseline:
+            reply = turn.get("text") or s["last_message_preview"] or ""
+            report = control.parse_report(reply)
+            done.append({**entry, "report": report} if report else {**entry, "preview": reply[-300:]})
+        elif status in ("waiting_permission", "waiting_question"):
+            asked = (s["pending"] or {}).get("text") or (turn.get("waiting") or {}).get("text") or ""
+            waiting.append({**entry, "kind": status.removeprefix("waiting_"), "text": asked[:200]})
+        elif status == "error":
+            errors.append({**entry, "text": (s["last_message_preview"] or "")[:200]})
+
+    if not baseline and snap == before:
+        return _dumps({"cursor": since or last})
+    number = int(store.get("n") or 0) + 1
+    cursor = f"t{number}"
+    snaps[cursor] = snap
+    for old in list(snaps)[:-TICK_KEPT]:
+        del snaps[old]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"n": number, "last": cursor, "snaps": snaps}))
+
+    def group(index: int, value) -> list[str]:
+        return sorted(sid for sid, state in snap.items() if state[index] == value)
+
+    def group_before(index: int, value) -> list[str]:
+        return sorted(sid for sid, state in (before or {}).items() if state[index] == value)
+
+    out: dict = {"cursor": cursor, "done": done, "waiting": waiting, "errors": errors}
+    if baseline:
+        out["first"] = True  # nothing to compare with: only what waits, runs or is cold
+    for name, index, value in (("running", 0, "running"), ("cold", 2, True)):
+        if baseline or group(index, value) != group_before(index, value):
+            out[name] = [handle(sid) for sid in group(index, value)]
+    return _dumps({k: v for k, v in out.items() if v not in ([], None)})
+
+
+@mcp.tool()
+async def tick(since: str = "") -> str:
+    """What changed in the open sessions since the last tick: one call per wake-up.
+
+    Returns a cursor and, only where there is something: done (turns that ended, with
+    their report), waiting (for Peter), errors, running and cold (idle past the cache
+    lifetime: the next message re-reads the whole context). Nothing changed: only the cursor.
+
+    Args:
+        since: A cursor from an earlier tick, to read again from there.
+    """
+    return await asyncio.to_thread(_errors(_tick), since)
+
+
 def _interrupt_session(sid: str) -> str:
     sid = _resolve_sid(sid, "")
     raw = _with_retry(lambda c: c.get_session(sid))
@@ -1611,7 +1701,23 @@ def _start_session(
         )
     out = model.build(found, start, stored)
     out["permission_mode"] = out["permission_mode"] or permission_mode
+    if worker_flags:
+        differs = _not_applied(found["id"], model_name, effort, permission_mode)
+        if differs:
+            out["not_applied"] = differs  # the session runs with these instead of what was asked
+            model.audit("start_session", found["id"], "", f"not_applied: {differs}")
     return _dumps(out)
+
+
+def _not_applied(full_id: str, model_name: str, effort: str, permission_mode: str) -> dict:
+    """Compare the session's init event with what it was started with; {} if it cannot be read."""
+    is_init = lambda e: e.get("type") == "system" and e.get("subtype") == "init"  # noqa: E731
+    try:
+        events, _ = _tail(full_id, want=is_init, n=1, budget_s=8.0)
+    except Exception:
+        return {}
+    init = next((e for e in reversed(events) if is_init(e)), None)
+    return control.not_applied(init, model_name, effort, permission_mode) if init else {}
 
 
 @mcp.tool()
@@ -1669,9 +1775,10 @@ list_sessions has the same plus repo, branch and last (time of the last activity
 `fields` argument picks columns, e.g. ["id","status","mr","model","effort","preview"].
 get_session gives everything about one session, including model, effort and context_usage.
 
-Daily loop: board for the overview; send_message with wait=true to give work and get the
-turn's result; wait_any to wait for sessions already working; read_session for what a
-session said (since_event_id for only the new part). Do not poll with list_sessions.
+Daily loop: tick on every wake-up (what ended, what waits for Peter, what runs; pass
+nothing, it remembers where you were); board only for a full overview; send_message with
+wait=true to give work and get the turn's result; wait_any to wait for sessions working;
+read_session for what a session said (since_event_id for only the new part). Do not poll with list_sessions.
 
 Turn results: status idle does not mean the request was carried out. Check tools_blocked
 and permission_denied; with empty tools_used read the response. After a blocked or denied

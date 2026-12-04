@@ -18,7 +18,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from cc_tap import control, model
+from cc_tap import control, model, turns
 from cc_tap.redact import redact_text
 from cc_tap.tail import state_path
 
@@ -494,6 +494,9 @@ def run(stdin_text: str, config: dict) -> str:
         return ""
     if isinstance(payload, dict) and payload.get("hook_event_name") == "UserPromptSubmit":
         return check_prompt(payload)
+    if isinstance(payload, dict) and payload.get("hook_event_name") in ("Stop", "Notification"):
+        turns.record(payload)  # a note for cc-tap; never a decision, never output
+        return ""
     if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
         return ""
     command = str((payload.get("tool_input") or {}).get("command") or "")
