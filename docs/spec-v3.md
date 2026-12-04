@@ -77,6 +77,7 @@ Dotyczy wszystkich narzędzi poza diagnostycznymi:
 - czasy są zapisywane jako `2026-12-04T07:02Z`, bez sekund;
 - listy obiektów o tych samych polach (`list_sessions`, `board`) mają postać `{"cols":[...],"rows":[[...],...]}`;
 - `tools_used` zostaje listą nazw bez powtórzeń: jest już krótka;
+- `others` w `wait_any` podaje stan pozostałych sesji jak w v2, pod uchwytami;
 - parametr `fields` w `list_sessions` i `get_session` wybiera pola; lista sesji domyślnie ma kolumny `id`, `status`, `jira`, `stage`, `title`, `repo`, `branch`, `last`, `pending`, a kolumna pusta we wszystkich wierszach jest pomijana;
 - `compact_results: false` w konfiguracji przywraca pełne obiekty z v2.
 
