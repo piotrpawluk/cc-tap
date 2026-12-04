@@ -83,8 +83,12 @@ def _with_retry(fn):
 
 
 def _dumps(value, **_ignored) -> str:
-    """Serialise a tool result as JSON with secrets masked."""
-    return json.dumps(redact(value), indent=2, default=str)
+    """Serialise a tool result as compact JSON with secrets masked.
+
+    The reader is a model: no indentation, and non-ASCII text is written as is, because
+    an escaped character costs several tokens where the character itself costs about one.
+    """
+    return json.dumps(redact(value), separators=(",", ":"), ensure_ascii=False, default=str)
 
 
 def _render(event: dict) -> str | None:
@@ -626,7 +630,7 @@ def board(cwd_prefix: str = "", updated_after: str = "", include_archived: bool 
     out: dict = {"rows": rows}
     if unlinked:
         out["linking_pending"] = unlinked
-    return json.dumps(redact(out), separators=(",", ":"), default=str)
+    return json.dumps(redact(out), separators=(",", ":"), ensure_ascii=False, default=str)
 
 
 @mcp.tool()
@@ -819,7 +823,7 @@ def read_session(
             out["warning"] = _incomplete_note(info)
         elif before and not info["reached_before"]:
             out["warning"] = f"did not reach {before} within the paging limit; nothing that old was read"
-    return json.dumps(out, indent=2, ensure_ascii=False, default=str)
+    return json.dumps(out, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
 def _read_session_text(session_id: str, last_n: int, before: str, max_chars: int) -> str:
