@@ -85,25 +85,32 @@ Dotyczy wszystkich narzędzi poza diagnostycznymi:
 - Opisy pozostałych narzędzi: jedno zdanie i po jednej linii na parametr. Zasady użycia przechodzą do zasobu `cc-tap://guide`, czytanego raz na rozmowę.
 - Cel: opisy narzędzi poniżej 6 tys. znaków.
 
-### A6. Profile: model i wysiłek na zadanie
+### A6. Dwa pokrętła: model i wysiłek na zadanie
 
-`start_session` dostaje parametr `profile`. Profil to para model i wysiłek z konfiguracji:
+`start_session` dostaje dwa niezależne parametry:
 
-| Profil | Model | Wysiłek | Do czego |
-| --- | --- | --- | --- |
-| `xlight` | `haiku` | `low` | odczyty, statusy, wdrożenie QA |
-| `light` | `sonnet` | `medium` | proste poprawki po review, drobne zmiany według gotowej specyfikacji |
-| `standard` (domyślny) | `opus` | `medium` | implementacja, testy, MR |
-| `deep` | `fable` | `high` | specyfikacja, analiza, trudne błędy |
+| Parametr | Wartości | Domyślnie |
+| --- | --- | --- |
+| `model` | `haiku`, `sonnet`, `opus`, `fable` | `opus` |
+| `effort` | `low`, `medium`, `high`, `xhigh` | `medium` |
 
-Modele ustalił Peter. Poziomy wysiłku są propozycją i można je zmienić w konfiguracji (`profiles`).
+Lista dozwolonych wartości i wartości domyślne są w konfiguracji (`models`, `efforts`, `default_model`, `default_effort`). Wartość spoza listy daje `invalid_argument`.
+
+Wskazówki dla orkiestratora, w zasobie `cc-tap://guide`:
+
+| Zadanie | Model | Wysiłek |
+| --- | --- | --- |
+| odczyty, statusy, wdrożenie QA | `haiku` | `low` |
+| poprawki po review, drobne zmiany według gotowej specyfikacji | `sonnet` | `medium` |
+| implementacja, testy, MR | `opus` | `medium` |
+| specyfikacja, analiza, trudne błędy | `fable` | `high` |
 
 - cc-tap dodaje do polecenia startu `--model` i `--effort`.
-- `set_profile(sid, profile)` zmienia profil działającej sesji, wysyłając `/model` i `/effort` przez Remote Control. Działa tylko dla sesji `idle`.
+- `tune_session(sid, model, effort)` zmienia jedno albo oba pokrętła działającej sesji, wysyłając `/model` i `/effort` przez Remote Control. Działa tylko dla sesji `idle`.
 - Model subagentów ustawia `CLAUDE_CODE_SUBAGENT_MODEL` w ustawieniach sesji (domyślnie `haiku`).
-- Profil jest widoczny w obiekcie sesji i w audycie.
+- Model i wysiłek są widoczne w obiekcie sesji i w audycie.
 
-Zmiana modelu w trakcie sesji unieważnia jej cache, więc `set_profile` opłaca się na granicy zadań, najlepiej razem z A7.
+Zmiana modelu w trakcie sesji unieważnia jej cache, więc opłaca się na granicy zadań, najlepiej razem z A7. Zmiana samego wysiłku jest tania.
 
 ### A7. Cache, kompakcja i ponowne użycie sesji
 
@@ -112,7 +119,7 @@ Po przerwie dłuższej niż czas życia cache (domyślnie 1 h na planie Petera, 
 - Obiekt sesji dostaje `ctx` (rozmiar kontekstu w tys. tokenów, z `usage` w API) i `cold: true`, gdy od ostatniej aktywności minęło więcej niż `cache_ttl_s`.
 - `send_message` do sesji zimnej z `ctx` powyżej `cold_ctx_warn_k` (domyślnie 60) wysyła wiadomość i dodaje w wyniku `note` z kosztem. Nie odmawia.
 - `compact_session(sid, focus)` wysyła `/compact <focus>`. Przeznaczone na koniec zadania, gdy sesja jest jeszcze ciepła.
-- `reuse_session(sid, prompt, jira_key, profile)` wysyła `/clear`, ustawia profil, czyści `stage` i `mr_url`, a potem wysyła nowe zadanie. Sesja zachowuje proces, katalog i uprawnienia. Tylko dla sesji `idle`.
+- `reuse_session(sid, prompt, jira_key, model, effort)` wysyła `/clear`, ustawia model i wysiłek, czyści `stage` i `mr_url`, a potem wysyła nowe zadanie. Sesja zachowuje proces, katalog i uprawnienia. Tylko dla sesji `idle`.
 - `handoff_session(sid, prompt)` dla dużej, zimnej sesji: prosi ją o notatkę przekazania w pliku scratch, zamyka ją i startuje nową w tym samym katalogu z tą notatką. Kosztuje jedną zimną turę zamiast każdej następnej.
 
 Reguła dla orkiestratora: po `done` kończącym zgłoszenie wybiera `reuse_session` (ten sam komponent, następne zgłoszenie) albo `close_session`. Sesji nie zostawia się bezczynnej z dużym kontekstem.
@@ -207,7 +214,7 @@ Od tych punktów zależy kształt implementacji. Każdy to jedno polecenie na Ma
 | --- | --- | --- |
 | 1 | czy `claude --bg` przyjmuje razem `--model`, `--effort`, `--plugin-dir`, `--strict-mcp-config` i `--remote-control` | brakujące ustawienia przechodzą do `settings.json` |
 | 2 | czy `outputStyle` z pliku `--settings` działa, a styl może pochodzić z wtyczki | styl trafia do `~/.claude/output-styles/` |
-| 3 | czy wiadomość `/compact ...`, `/clear`, `/model ...`, `/effort ...` wysłana przez API sesji jest wykonywana jako polecenie | A6 `set_profile` i A7 ograniczają się do nowych sesji |
+| 3 | czy wiadomość `/compact ...`, `/clear`, `/model ...`, `/effort ...` wysłana przez API sesji jest wykonywana jako polecenie | A6 `tune_session` i A7 ograniczają się do nowych sesji |
 | 4 | czy po `/clear` sesja zachowuje ten sam identyfikator w API | `reuse_session` zwraca nowy uchwyt |
 | 5 | czy makro z wtyczki uruchamia się z wiadomości przez Remote Control | makra stają się krótkimi hasłami rozwijanymi przez hook `UserPromptSubmit` |
 | 6 | czy hook `Stop` w sesji w tle dostaje `last_assistant_message` | A8 zapisuje tylko czas końca tury |
@@ -218,7 +225,7 @@ Od tych punktów zależy kształt implementacji. Każdy to jedno polecenie na Ma
 1. Sprawdzenie siedmiu punktów powyżej.
 2. A5, A1, A4: kształt wyników i narzędzi (same testy jednostkowe).
 3. B1-B3 i A2: konfiguracja sesji i kontrakt odpowiedzi.
-4. A6: profile.
+4. A6: model i wysiłek.
 5. A8 i A3: hook `Stop` i `tick`.
 6. A7 i B4: kompakcja, ponowne użycie, makra.
 7. Aktualizacja `spec-v2.md` do stanu po scaleniu i synchronizacja kopii w Claude Docs.
@@ -229,12 +236,13 @@ Po każdym kroku test przez mostek na gałęzi.
 
 Przed krokiem 2 i po kroku 6 ten sam scenariusz: start sesji, jedno zadanie do MR, trzy odpytania stanu, zamknięcie. Mierzone: znaki opisów narzędzi, łączna liczba znaków wyników cc-tap, tokeny sesji roboczej z `usage`. Cel: wyniki cc-tap o połowę krótsze.
 
-## Decyzje do potwierdzenia
+## Decyzje
 
-| Nr | Decyzja | Przyjęte, jeśli brak odpowiedzi |
+| Nr | Decyzja | Ustalenie |
 | --- | --- | --- |
-| 1 | wysiłek w profilach (modele są ustalone) | tabela z A6 |
-| 2 | serwery MCP potrzebne sesjom roboczym | żadne; Jira i GitLab przez CLI |
-| 3 | pamięć automatyczna w sesjach roboczych | wyłączona |
-| 4 | lista i treść makr | tabela z B4, treść do napisania razem z Peterem |
+| 1 | model i wysiłek | dwa osobne parametry; domyślnie `opus` i `medium` (Peter, 4 grudnia) |
+| 2 | serwery MCP potrzebne sesjom roboczym | żadne; Jira i GitLab przez CLI. Na próbę, do korekty |
+| 3 | pamięć automatyczna w sesjach roboczych | wyłączona. Na próbę, do korekty |
+| 4 | lista i treść makr | lista z B4; treść spisze orkiestrator Petera na podstawie tego, co dziś zleca sesjom |
 | 5 | usunięcie `wait_session` i `close_sessions` | tak |
+| 6 | zakres angielskiego | tylko wiadomości orkiestrator-sesja i raporty; artefakty w języku projektu |
