@@ -91,9 +91,12 @@ Dotyczy wszystkich narzędzi poza diagnostycznymi:
 
 | Profil | Model | Wysiłek | Do czego |
 | --- | --- | --- | --- |
-| `light` | `haiku` | `low` | odczyty, statusy, wdrożenie QA, proste poprawki po review |
-| `standard` (domyślny) | `sonnet` | `medium` | implementacja według gotowej specyfikacji, testy, MR |
-| `deep` | `opus` | `high` | specyfikacja, analiza, trudne błędy |
+| `xlight` | `haiku` | `low` | odczyty, statusy, wdrożenie QA |
+| `light` | `sonnet` | `medium` | proste poprawki po review, drobne zmiany według gotowej specyfikacji |
+| `standard` (domyślny) | `opus` | `medium` | implementacja, testy, MR |
+| `deep` | `fable` | `high` | specyfikacja, analiza, trudne błędy |
+
+Modele ustalił Peter. Poziomy wysiłku są propozycją i można je zmienić w konfiguracji (`profiles`).
 
 - cc-tap dodaje do polecenia startu `--model` i `--effort`.
 - `set_profile(sid, profile)` zmienia profil działającej sesji, wysyłając `/model` i `/effort` przez Remote Control. Działa tylko dla sesji `idle`.
@@ -230,7 +233,7 @@ Przed krokiem 2 i po kroku 6 ten sam scenariusz: start sesji, jedno zadanie do M
 
 | Nr | Decyzja | Przyjęte, jeśli brak odpowiedzi |
 | --- | --- | --- |
-| 1 | modele i wysiłek w profilach | tabela z A6 |
+| 1 | wysiłek w profilach (modele są ustalone) | tabela z A6 |
 | 2 | serwery MCP potrzebne sesjom roboczym | żadne; Jira i GitLab przez CLI |
 | 3 | pamięć automatyczna w sesjach roboczych | wyłączona |
 | 4 | lista i treść makr | tabela z B4, treść do napisania razem z Peterem |
