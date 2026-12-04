@@ -1,160 +1,215 @@
-<!-- mcp-name: io.github.es617/cc-tap -->
-
 # cc-tap
 
 [![MCP](https://img.shields.io/badge/MCP-compatible-blue)](https://modelcontextprotocol.io)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
-Experimental MCP server that lets Claude Desktop see into and interact with Claude Code [Remote Control](https://code.claude.com/docs/en/remote-control) sessions.
+An experimental MCP server through which one Claude (the orchestrator, for example in the Claude
+app) starts, reads, steers and closes several Claude Code sessions running on your machine with
+[Remote Control](https://code.claude.com/docs/en/remote-control).
 
-> **Example:** Ask Claude Desktop *"what's my Code session working on?"* and get a real answer.
+This is a fork of [es617/cc-tap](https://github.com/es617/cc-tap), which lets Claude Desktop look
+into a Claude Code session. The fork turns it into an orchestration layer: session objects with
+repository, branch and status, a guard against dangerous commands, and a communication format
+built for a model on both ends, where every token of a tool result is paid for.
 
-![cc-tap demo](https://raw.githubusercontent.com/es617/cc-tap/main/docs/demo.gif)
+## What it does
 
+- **Sees sessions as work items:** repository, branch, worktree, status, Jira key, merge request,
+  context size, and what a session is waiting for.
+- **Drives them:** start in an allowed directory with a chosen model and effort, send messages,
+  wait for one or several turns, interrupt, hand work over to a fresh session, close.
+- **Keeps results small:** short handles instead of long IDs, no empty fields, tables instead of
+  repeated keys, and a one-line report from the worker instead of its prose.
+- **Keeps the user in charge:** cc-tap has no tool to approve a permission prompt, to merge or to
+  deploy to production, and a hook in every worker session denies such commands.
 
-## Why this exists
+## Install
 
-Claude Desktop and Claude Code are separate worlds. Both build up rich context on your project, but neither can see what the other is doing. A design idea on Desktop that should drive an implementation in Code, or an implementation detail in Code that the Desktop conversation needs; both require you to copy-paste between windows and re-explain context that already exists.
-
-Claude Code's [Remote Control](https://code.claude.com/docs/en/remote-control) lets you drive a session from another device, but that's still you driving the same session. cc-tap is for the other axis: letting a different agent (Claude Desktop, or another Claude Code instance) read and interact with a running CC session through MCP.
-
-## Who is this for
-
-- Developers who use both Claude Desktop and Claude Code
-- Anyone who wants to monitor or interact with CC sessions programmatically
-- Multi-agent workflows where one Claude instance needs to coordinate with another
-
-## Quickstart
-
-```bash
-pip install cc-tap
-```
-
-Requires an active Claude Code login (`claude /login`) and [Remote Control](https://code.claude.com/docs/en/remote-control) enabled.
-
-### Claude Code
+Requires Python 3.11+, an active Claude Code login (`claude /login`) and Remote Control enabled.
 
 ```bash
-claude mcp add cc-tap -- cc_tap
+git clone https://github.com/piotrpawluk/cc-tap.git
+cd cc-tap
+python3 -m venv .venv
+.venv/bin/pip install -e .
 ```
 
-### Claude Desktop
-
-Add to `claude_desktop_config.json`:
+Add the server to `claude_desktop_config.json` with the full path of the installed command:
 
 ```json
 {
   "mcpServers": {
     "cc-tap": {
-      "command": "cc_tap",
+      "command": "/path/to/cc-tap/.venv/bin/cc_tap",
       "args": []
     }
   }
 }
 ```
 
+Or in Claude Code:
+
+```bash
+claude mcp add cc-tap -- /path/to/cc-tap/.venv/bin/cc_tap
+```
+
+Then generate what worker sessions are started with (see [Worker sessions](#worker-sessions)):
+
+```bash
+/path/to/cc-tap/.venv/bin/cc_tap setup
+```
+
+Restart the Claude app after every update of cc-tap: the server keeps running the old code until
+the app is quit.
+
 ## Tools
 
 | Tool | Description |
 |------|-------------|
-| `list_sessions` | Sessions as JSON objects: `sid`, `title`, `origin`, `status`, `cwd`, `branch`, `worktree`, `last_activity_at`, `pending`, `meta`. Filters: `status`, `cwd_prefix`, `jira_key`, `query`, `updated_after`, `origin`; paging with `limit` and `cursor` |
-| `board` | Compact overview, one row per session, grouped by Jira key |
-| `get_session` | One session object plus model, token usage and its local transcript |
+| `guide` | How to use the tools; the orchestrating model reads it once per conversation |
+| `tick` | What changed in the open sessions since the last call: ended turns with their report, sessions waiting for the user, errors, and the running and cold sets when they change |
+| `board` | Overview, one row per open session, grouped by Jira key |
+| `list_sessions` | Sessions as a table. Filters: `status`, `cwd_prefix`, `jira_key`, `query`, `updated_after`, `origin`; `fields` picks columns; paging with `limit` and `cursor` |
+| `get_session` | Everything about one session: full ID, model, context size, last report, transcript |
 | `set_meta` | Set `jira_key`, `stage`, `mr_url` of a session (stored locally, audited) |
-| `read_session` | Conversation as JSON events (`event_id`, `role`, `text`, `ts`); `since_event_id` follows a session incrementally, `before` reaches older parts, `roles` selects user/assistant/tool/interrupted/error, `max_chars` bounds the size |
-| `send_message` | Send a message; with `wait` returns the reply, or `waiting_permission` / `waiting_question` with `pending`. Refuses a running session unless `queue` is set |
+| `read_session` | The conversation as events (`event_id`, `role`, `text`, `ts`); `since_event_id` follows a session incrementally, `before` reaches older parts, `roles` filters, `max_chars` bounds the size |
+| `start_session` | Start a background session with Remote Control in an allowed directory, with `model` and `effort` |
+| `send_message` | Send a message; with `wait` returns the turn's result, or `waiting_permission` / `waiting_question` with what is pending. Refuses a running session unless `queue` is set |
 | `wait_any` | Wait for the first of one or several sessions to end its turn or start waiting for the user |
-| `tick` | What changed in the open sessions since the last call: ended turns with their report, sessions waiting for the user, errors |
-| `interrupt_session` | Ask a session to stop its current turn (experimental) |
-| `close_session` | Stop an idle, offline or failed session's process (one or several), archive it, and drop messages it never picked up |
-| `handoff_session` | Close a session and start a fresh one in the same directory, optionally after a handoff note |
-| `guide` | How to use the tools, for the orchestrating model |
-| `start_session` | Start a background Claude Code session with Remote Control in an allowed directory |
-| `get_session_events`, `list_sessions_raw`, `probe_events` | Diagnostics: raw events and raw API objects; offered only with `debug_tools: true` |
+| `interrupt_session` | Ask a session to stop its current turn (experimental; does not clear a permission prompt) |
+| `handoff_session` | Close a session and start a fresh one in the same directory, by default after the old one wrote a handoff note: the way to clear context or change model |
+| `close_session` | Stop the process of one or several idle, offline or failed sessions, archive them, and return the messages they never read |
 
-The session ID parameter is `sid`; it takes a short handle (`s7`), a Jira key or the full ID.
-Results are shortened for a reading model (handles, no empty fields, tables as `cols`/`rows`);
-`compact_results: false` in the configuration returns the full objects.
+Three diagnostic tools (`get_session_events`, `list_sessions_raw`, `probe_events`) are offered only
+with `debug_tools: true`.
 
-Worker sessions are started with a generated set-up (`cc_tap setup`, in `~/.cc-tap/worker/`):
-the guard's settings, a terse reply style ending in a report line, the user's standing rules
-(`~/.cc-tap/rules.md`) and macros (`~/.cc-tap/macros/`), and no MCP servers. See `docs/spec-v3.md`. Recognisable secrets in results are masked as `***REDACTED***`;
-this is pattern matching, not a guarantee.
+Every tool takes the session as `sid`: a handle (`s7`), a Jira key (if exactly one open session
+works on it) or the full ID.
 
-Working directory and branch of a local session come from Claude Code's transcript in
-`~/.claude/projects`, because the session API does not report them. cc-tap keeps its own state
-(read positions, transcript links, meta, audit log) in `~/.cc-tap`, or in `CC_TAP_STATE_DIR`.
+## Result format
 
-Optional `~/.cc-tap/config.json`:
+Results are written for a reading model:
 
-```json
-{
-  "allowed_dirs": ["~/workspace/infra", "~/workspace/fb", "~/workspace/simple-rag"],
-  "max_running": 5,
-  "session_settings_file": "",
-  "allow_auto_mode": false,
-  "sender_tag": "[orchestrator]",
-  "claude_bin": "claude",
-  "start_with_remote_control": true,
-  "max_wait_s": 110,
-  "pickup_timeout_s": 25
-}
-```
+- sessions are named by a short handle in `id`; handles are stable and stored in `~/.cc-tap`;
+- empty and default fields are left out, paths start at `~` or at the repository, times are UTC to
+  the minute;
+- lists of like objects come as `{"cols": [...], "rows": [[...], ...]}`;
+- a worker session ends each turn with one line, `R: STATE | key=value | sentence`, and the turn's
+  result carries it parsed as `report` (`state` is `done`, `partial`, `blocked`, `need_peter` or
+  `failed`; keys such as `mr`, `branch`, `pipeline`, `file`, `next`). The prose is left out unless
+  `detail: "full"` is passed.
 
-`session_settings_file` is passed to every started session with `--settings`; use it for rules
-that must hold in orchestrated sessions.
+`compact_results: false` returns the full objects instead. Recognisable secrets in every result
+are masked as `***REDACTED***`; this is pattern matching, not a guarantee.
 
-### Guard hook
+## Worker sessions
 
-`cc_tap_guard` is a Claude Code `PreToolUse` hook for those sessions. It parses each Bash command
-line and judges every command in it, including those inside `sh -c`, `eval`, `xargs` and subshells.
+`cc_tap setup` writes `~/.cc-tap/worker/`, and `start_session` passes it to every session it
+starts. It rebuilds itself when cc-tap, the configuration, the rules or a macro change.
+
+| Part | What it is |
+|------|------------|
+| `settings.json` | The guard hook and its allow and deny rules, `Stop` and `Notification` hooks that tell cc-tap when a turn ends or waits for approval, the reply style, auto memory and prompt suggestions off, a cheaper model for subagents, optional memory-file exclusions and compact window |
+| Reply style | A terse style for a reader that is a model, with the report line as its contract, followed by your standing rules |
+| Standing rules | `~/.cc-tap/rules.md`: rules that hold in every worker session, given once at its start instead of in every message. Created from a template on first run; yours to edit |
+| Macros | `~/.cc-tap/macros/<name>.md` (or `<name>/SKILL.md`): repeatable procedures, loaded as skills and called with a message `/cc-tap-worker:<name> <arguments>` |
+| `mcp.json` | The MCP servers worker sessions get. Empty by default: every server's tool descriptions cost context in every session |
+
+Rules and macros describe your own process and may name hosts, projects and accounts, so they
+live in `~/.cc-tap/`, not in this repository.
+
+### Model and effort
+
+`start_session` takes `model` (`haiku`, `sonnet`, `opus`, `fable`) and `effort` (`low`, `medium`,
+`high`, `xhigh`); the defaults are `opus` and `medium`. Both hold for the life of the session:
+slash commands such as `/model`, `/effort`, `/compact` and `/clear` do not run when sent through
+the session API. To change either, or to clear the context, use `handoff_session`. If a session
+starts with something else than was asked for, the result says so in `not_applied`.
+
+### Context and cost
+
+- `ctx` (thousands of tokens) and `ctx_pct` show how full a session's context is; `cold` marks an
+  idle session whose prompt cache has run out (`cache_ttl_s`), so that its next message re-reads
+  the whole context at full price. `send_message` to such a session adds a note with the cost.
+- `worker_compact_window` (default 200000) makes worker sessions compact their context earlier
+  than Claude Code would.
+- `worker_memory_excludes` lists memory files (`CLAUDE.md`, `.claude/rules/*.md`) that worker
+  sessions should not load, as paths or globs. Rules without a `paths:` header load into every
+  session of a repository and can make up most of its starting context; check with `/context`.
+
+## Guard
+
+`cc_tap_guard` is the hook behind worker sessions. As a `PreToolUse` hook it parses each Bash
+command line and judges every command in it, including those inside `sh -c`, `eval`, `xargs` and
+subshells.
 
 - **Denied:** production deploy jobs (`guard_production_jobs`), merging, playing jobs or creating
   pipelines through the GitLab API, GraphQL mutations.
 - **Allowed without a prompt:** reads through `glab api`, comments on merge requests, read-only
-  `glab ci` commands, `glab ci trigger` of the QA and staging jobs (`guard_allowed_jobs`), routine
-  `glab mr` commands, `--help`, and `snapshot/` tags.
-- **Asks the user:** other `glab ci`, `glab api` and `glab mr` commands and writes to the GitLab API
-  through `curl`.
+  `glab ci` commands, `glab ci trigger` of the jobs in `guard_allowed_jobs`, routine `glab mr`
+  commands, `--help`, and `snapshot/` tags.
+- **Asks the user:** other `glab ci`, `glab api` and `glab mr` commands and writes to the GitLab
+  API through `curl`.
 
-Every decision is written to the audit log with the rule that matched. Generate the settings file,
-which also carries allow and deny rules and gives sessions a scratch directory under
-`~/.cc-tap/scratch`:
-
-```bash
-cc_tap_guard --print-settings > ~/.cc-tap/session-settings.json
-```
+Deny rules win over allow rules, also in chained commands. Every decision goes to the audit log
+(`~/.cc-tap/audit.jsonl`) with the rule that matched. The same program blocks messages that were
+dropped when a session was closed, should that session be resumed.
 
 The hook reads the text of a command; it cannot see what a script does. Treat it as a safety net
-and give sessions a GitLab token that cannot deploy to production. cc-tap has no tool to approve a permission request, to merge,
-or to delete a session.
+and give sessions a GitLab token that cannot deploy to production.
+
+## Configuration
+
+Optional `~/.cc-tap/config.json`; every key has a default.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `allowed_dirs` | three example directories | `start_session` works only in these and below |
+| `max_running` | `5` | Sessions started by the orchestrator that may run at once |
+| `allow_auto_mode` | `false` | Offer permission mode `auto` in `start_session` |
+| `sender_tag` | `[orchestrator]` | Put in front of every message cc-tap sends, except slash commands |
+| `guard_production_jobs`, `guard_allowed_jobs` | | Job names the guard denies, and those it lets through |
+| `max_wait_s` | `110` | Longest wait of one tool call |
+| `pickup_timeout_s` | `25` | How long a message may go unnoticed before the session counts as offline |
+| `compact_results` | `true` | The shortened result format |
+| `debug_tools` | `false` | Offer the diagnostic tools |
+| `worker_setup` | `true` | Start sessions with the generated worker set-up; off, only `session_settings_file` is passed |
+| `default_model`, `default_effort` | `opus`, `medium` | What `start_session` uses when not told |
+| `subagent_model` | `haiku` | Model for the workers' subagents |
+| `cache_ttl_s` | `3600` | After this idle time a session is `cold` |
+| `cold_ctx_warn_k` | `60` | Context size above which a message to a cold session gets a cost note |
+| `worker_memory_excludes` | `[]` | Memory files worker sessions do not load |
+| `worker_compact_window` | `200000` | Tokens at which worker sessions compact; `0` leaves the default |
+| `claude_bin`, `start_with_remote_control`, `session_settings_file` | | How sessions are launched |
+
+State (handles, read positions, transcript links, meta, the audit log, scratch directories of
+sessions, turn files written by the hooks) is kept in `~/.cc-tap`, or in `CC_TAP_STATE_DIR`.
 
 ## How it works
 
-cc-tap reads your Claude Code OAuth credentials (from macOS Keychain or `~/.claude/.credentials.json`) and talks to the same API that Claude Code's [Remote Control](https://code.claude.com/docs/en/remote-control) web UI uses. No additional authentication needed.
+cc-tap reads your Claude Code OAuth credentials (from the macOS Keychain or
+`~/.claude/.credentials.json`) and talks to the API that the Remote Control web UI uses; see
+[PROTOCOL.md](PROTOCOL.md). Working directory and branch of a local session come from Claude
+Code's transcript in `~/.claude/projects`, because the session API does not report them. Sessions
+are started with `claude --bg` and stopped with `claude stop`.
 
-Sessions are accessed via HTTP polling (~1.5s latency). Messages you send appear in the target CC session as if typed by the user.
+The design and the reasons behind it are in [docs/spec-v2.md](docs/spec-v2.md) (orchestration,
+safety) and [docs/spec-v3.md](docs/spec-v3.md) (token economy); both are in Polish.
 
 ## Limitations
 
-- **Tool approval** — the session runtime only picks up approvals via WebSocket (behind Cloudflare bot protection). You can see pending tool requests via `send_and_wait`, but must approve them in the CC terminal or claude.ai/code web UI.
-- **Not real-time** — uses HTTP polling, not WebSocket streaming. ~1.5s latency.
-- **Undocumented API** — uses internal Anthropic endpoints that may change without notice.
-- **Local only** — reads credentials from the local machine. Can't be deployed as a remote service.
-
-## Protocol
-
-See [PROTOCOL.md](https://github.com/es617/cc-tap/blob/main/PROTOCOL.md) for the reverse-engineered Claude Code Remote session API documentation.
+- **No approvals:** a permission prompt or a question is answered by the user in Claude Code.
+  cc-tap reports it and waits; it cannot answer or dismiss it.
+- **Polling:** turns are followed over HTTP with about 1.5 s latency.
+- **Undocumented API:** the session endpoints are internal and may change without notice.
+- **Local only:** credentials and transcripts are read from the machine cc-tap runs on.
 
 ## Development
 
 ```bash
-git clone https://github.com/es617/cc-tap.git
-cd cc-tap
 pip install -e ".[dev,test]"
-pre-commit install
-pytest
+ruff check . && ruff format --check . && pytest
 ```
 
 ## Disclaimer
