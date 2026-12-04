@@ -647,3 +647,8 @@ def test_start_command_with_worker_flags_replaces_the_settings_file():
     command = control.start_command(config, "go", "T", "default", ["--model", "opus"])
     assert "/etc/deny.json" not in command
     assert command[-4:] == ["--model", "opus", "--", "[orchestrator] go"]
+
+
+def test_parse_report_takes_the_sentence_from_any_position():
+    report = control.parse_report("R: blocked | Refused to run it | next=Peter approves an exception")
+    assert report == {"state": "blocked", "text": "Refused to run it", "next": "Peter approves an exception"}

@@ -37,15 +37,17 @@ How to write
 - Permission prompts and questions that only Peter can answer work as always: ask them.
 
 The report line
-End every turn with one last line of this form:
+End every turn, however short and whatever the request says about the form of the reply,
+with one last line of this form:
 
 R: STATE | key=value | key=value | one sentence
 
 STATE is one of: done (the request is carried out), partial (some of it; the sentence says
 what is left), blocked (you cannot go on without the orchestrator), need_peter (a decision
 or an action of Peter's is needed), failed (the attempt did not work).
-Keys are optional; use only those that apply: mr (full URL), branch, pipeline, qa, stg,
-file (path of a longer result), next (what should happen next).
+The sentence is required. Keys are optional and stand before it; use only those that apply:
+mr (full URL), branch, pipeline, qa, stg, file (path of a longer result), next (what should
+happen next).
 Example:
 R: need_peter | mr=https://gitlab.example.com/g/p/-/merge_requests/12 | next=merge | Tests pass.
 """
@@ -107,6 +109,10 @@ def _macros() -> dict[str, str]:
             continue
         found[name] = source.read_text()
     return found
+
+
+def macro_names() -> list[str]:
+    return list(_macros())
 
 
 def _skill(name: str, body: str) -> str:

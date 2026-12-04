@@ -594,7 +594,8 @@ _REPORT_KEY_RE = re.compile(r"^([a-z_]{1,12})=(.+)$", re.DOTALL)
 def parse_report(text: str) -> dict | None:
     """The report line a worker session ends its turn with, as {state, <keys>, text}.
 
-    The line is the last non-empty line of the reply: `R: STATE | key=value | ... | sentence`.
+    The line is the last non-empty line of the reply: `R: STATE | key=value | ... | sentence`;
+    the sentence is whatever is not a key, in any position.
     Returns None if the reply does not end with such a line or names an unknown state.
     """
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
@@ -604,12 +605,15 @@ def parse_report(text: str) -> dict | None:
     if not parts or parts[0] not in REPORT_STATES:
         return None
     report: dict = {"state": parts[0]}
-    for index, part in enumerate(parts[1:], start=1):
+    prose = []
+    for part in parts[1:]:
         pair = _REPORT_KEY_RE.match(part)
         if pair and pair.group(1) not in ("state", "text"):
             report[pair.group(1)] = pair.group(2).strip()
-        elif index == len(parts) - 1:
-            report["text"] = part
+        elif part:
+            prose.append(part)  # the sentence, wherever the session put it
+    if prose:
+        report["text"] = " | ".join(prose)
     return report
 
 

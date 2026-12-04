@@ -36,6 +36,8 @@ SESSION_COLUMNS = {
     "preview": lambda s: s.get("last_message_preview"),
     "mr": lambda s: (s.get("meta") or {}).get("mr_url"),
     "alive": lambda s: s.get("worker_alive"),
+    "model": lambda s: (s.get("meta") or {}).get("model"),
+    "effort": lambda s: (s.get("meta") or {}).get("effort"),
 }
 DEFAULT_SESSION_COLUMNS = ("id", "status", "jira", "stage", "title", "repo", "branch", "last", "pending")
 

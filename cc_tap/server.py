@@ -673,7 +673,7 @@ def board(cwd_prefix: str = "", updated_after: str = "", include_archived: bool 
             "jira_key": s["meta"]["jira_key"],
             "stage": s["meta"]["stage"],
             "status": s["status"],
-            "title": s["title"][:40],
+            "title": s["title"] if len(s["title"]) <= 40 else s["title"][:39] + "…",
             "sid": s["sid"],
         }
         if s["pending"]:
@@ -698,7 +698,7 @@ def board(cwd_prefix: str = "", updated_after: str = "", include_archived: bool 
             "mr": lambda r: r.get("mr_url"),
             "bypass": lambda r: r.get("bypass"),
         }
-        out["rows"] = wire.table(_shape(redact(rows)), columns, list(columns))
+        out["board"] = wire.table(_shape(redact(out.pop("rows"))), columns, list(columns))
     return _dumps(out)
 
 
@@ -741,6 +741,11 @@ def get_session(sid: str, fields: list[str] | None = None) -> str:
         out["local"] = {
             k: local.get(k) for k in ("transcript", "local_session_id", "transcript_modified_at", "linked_by")
         }
+    if COMPACT:
+        report = control.parse_report(str(out.get("last_message_preview") or ""))
+        if report:  # the same shape a turn result has; the preview would only repeat it
+            out["report"] = report
+            out.pop("last_message_preview")
     if fields:
         out = {k: v for k, v in out.items() if k in fields or k == "sid"}
     return _dumps(out, full=True)
@@ -1538,6 +1543,12 @@ def _start_session(
     )
     worker_flags = None
     if config.get("worker_setup"):
+        # The standing rules already say what the scratch directory is for.
+        prompt = prompt.replace(
+            "Scratch directory for temporary files and scripts (use it instead of /tmp):",
+            "Scratch directory:",
+            1,
+        )
         worker.ensure(config)
         worker_flags = worker.start_flags(config, model_name, effort)
     command = control.start_command(config, prompt, title, permission_mode, worker_flags)
@@ -1645,10 +1656,18 @@ IDs: every tool takes `sid` as a handle (s7), a Jira key (PC-1001, if exactly on
 session works on it) or the full session ID. Results name sessions by handle in `id`.
 Results are shortened: empty and default fields are left out (no `pending` = nothing
 pending, no `worker_alive` = as the status implies), paths start at ~ or at the repo (./x),
-times are UTC to the minute, lists come as {cols, rows}.
+times are UTC to the minute, lists come as {cols, rows}; a column appears only when some
+row has a value for it.
 
 Statuses: running, idle, waiting_question, waiting_permission (both wait for Peter),
 error, offline (no process: Peter must resume it), archived (closed).
+
+Tables: board (key `board`) has one row per open session: jira, stage (what set_meta
+stored), status, title (cut at 40 characters, marked with …), id, and when they apply
+pending (what the session waits for), mr, bypass (runs without permission prompts).
+list_sessions has the same plus repo, branch and last (time of the last activity); its
+`fields` argument picks columns, e.g. ["id","status","mr","model","effort","preview"].
+get_session gives everything about one session, including model, effort and context_usage.
 
 Daily loop: board for the overview; send_message with wait=true to give work and get the
 turn's result; wait_any to wait for sessions already working; read_session for what a
@@ -1658,28 +1677,32 @@ Turn results: status idle does not mean the request was carried out. Check tools
 and permission_denied; with empty tools_used read the response. After a blocked or denied
 command do not ask for it again another way: tell Peter.
 
+Reports: a worker session ends its turn with the line `R: STATE | key=value | sentence`.
+send_message, wait_any and get_session return it parsed as `report` {state, text, and any
+of mr, branch, pipeline, qa, stg, file, next}; state is done, partial, blocked, need_peter
+or failed; text can be missing. When there is a report the prose is left out: pass
+detail='full' to send_message or wait_any, or use read_session, to see it. A reply without
+a report line comes back as `response`, cut at 600 characters (response_cut).
+
+Starting: start_session(cwd, prompt, title, model, effort, ...) works only in these
+directories and below: {dirs}. Model and effort cannot be changed later: haiku/low for
+reads, status checks and QA deploys; sonnet/medium for review fixes and small changes from
+a finished spec; opus/medium (default) for implementation; fable/high for specs, analysis
+and hard defects. Efforts: low, medium, high, xhigh.
+
+Macros: a message starting with '/' is sent without the sender tag, so a worker's skill
+can be called by name: /cc-tap-worker:<name> <arguments>. Available: {macros}.
+Built-in commands (/compact, /clear, /model, /effort) do not run when sent this way.
+
+Standing rules (merge, production, scratch files) are in every worker's instructions
+already; do not repeat them in messages. Write to sessions in English; write to Peter in
+his language.
+
 Limits that hold whatever you send: production deploys and merges are Peter's; cc-tap has
-no tool to approve a permission prompt; start_session only works in allowed directories.
+no tool to approve a permission prompt.
 
 Ending work: close_session for idle, offline or error sessions (interrupt_session first if
 one is running). It returns the messages the session never read in dropped_messages.
-
-Replies: a worker session ends its turn with a report line, returned as `report`
-{state, mr, branch, pipeline, qa, file, next, text}; state is done, partial, blocked,
-need_peter or failed. The prose is left out when there is a report (detail='full' or
-read_session to see it). Write to sessions in English; write to Peter in his language.
-
-Model and effort are chosen at start_session and cannot be changed later: haiku/low for
-reads, status checks and QA deploys; sonnet/medium for review fixes and small changes from
-a finished spec; opus/medium (default) for implementation; fable/high for specs, analysis
-and hard defects.
-
-Macros: a message starting with '/' is sent without the sender tag, so a worker's skill
-can be called by name, e.g. /cc-tap-worker:qa PC-1020. Built-in commands (/compact, /clear,
-/model, /effort) do not run when sent this way.
-
-Standing rules (merge, production, scratch files) are in every worker's instructions
-already; do not repeat them in messages.
 """
 
 DEBUG_TOOLS = ("list_sessions_raw", "get_session_events", "probe_events")
@@ -1698,7 +1721,10 @@ def hidden_tools(config: dict) -> list[str]:
 @mcp.tool()
 def guide() -> str:
     """How to use these tools; read once per conversation."""
-    return GUIDE
+    config = control.load_config()
+    macros = ", ".join(sorted(worker.macro_names())) or "none installed"
+    dirs = ", ".join(str(d) for d in config.get("allowed_dirs", []))
+    return GUIDE.replace("{dirs}", dirs).replace("{macros}", macros)
 
 
 def main():

@@ -645,7 +645,7 @@ def test_start_session_starts_in_an_allowed_directory(actions, starting, tmp_pat
     scratch = out["meta"]["scratch"]
     assert scratch.startswith(str(tmp_path / "scratch" / "PC-900-"))
     assert (tmp_path / "scratch").is_dir()
-    assert command[-1].startswith("[orchestrator] Scratch directory for temporary files and scripts")
+    assert command[-1].startswith("[orchestrator] Scratch directory:")
     assert scratch in command[-1]
     assert "Work on git branch 'PC-900'" in command[-1]
     assert json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])["result"] == "started"
@@ -1190,7 +1190,7 @@ def test_jira_key_ignores_closed_sessions(compact, tmp_path):
 
 
 def test_compact_board_is_a_table(compact):
-    rows = tool("board", {})["rows"]
+    rows = tool("board", {})["board"]
     assert "id" in rows["cols"] and "status" in rows["cols"]
     assert all(wire.is_handle(r[rows["cols"].index("id")]) for r in rows["rows"])
 
