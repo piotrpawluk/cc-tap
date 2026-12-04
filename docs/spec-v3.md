@@ -185,6 +185,8 @@ Po starcie cc-tap czyta zdarzenie `init` sesji, które podaje `model`, `effort` 
 | `promptSuggestionEnabled` | `false` | podpowiedzi czyta tylko człowiek |
 | `awaySummaryEnabled` | `false` | jak wyżej |
 | `env.CLAUDE_CODE_SUBAGENT_MODEL` | `haiku` | tańsze subagenty |
+| `claudeMdExcludes` | lista z `worker_memory_excludes` w konfiguracji (domyślnie pusta) | pliki pamięci (`CLAUDE.md`, reguły), których sesje robocze nie ładują; do potwierdzenia przez mostek, że działa z pliku `--settings` |
+| `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` | `worker_compact_window` z konfiguracji (domyślnie nieustawione) | niższy próg automatycznej kompakcji (A7) |
 | `hooks.Stop`, `hooks.Notification` | `cc_tap_guard` | sygnał końca tury (A8) |
 
 `CLAUDE.md` projektu jest ładowany jak dotąd: sesja potrzebuje zasad repozytorium. Czasu życia cache nie ustawiamy; na planie Petera domyślnie wynosi 1 h. Limit wyjścia poleceń (`BASH_MAX_OUTPUT_LENGTH`) zostaje domyślny.

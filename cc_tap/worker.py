@@ -8,6 +8,7 @@ and the macros. They stay out of the cc-tap repository, because they name hosts 
 
 import hashlib
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -97,6 +98,12 @@ def settings(config: dict, command: str) -> dict:
     out["promptSuggestionEnabled"] = False
     out["awaySummaryEnabled"] = False
     out["env"] = {"CLAUDE_CODE_SUBAGENT_MODEL": str(config.get("subagent_model") or "haiku")}
+    excludes = [os.path.expanduser(str(p)) for p in config.get("worker_memory_excludes") or []]
+    if excludes:
+        out["claudeMdExcludes"] = excludes
+    window = int(config.get("worker_compact_window") or 0)
+    if window > 0:
+        out["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(window)
     return out
 
 

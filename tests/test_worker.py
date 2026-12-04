@@ -71,3 +71,17 @@ def test_mcp_file_is_the_users_once_written(state):
     (state / "worker/mcp.json").write_text(mine)
     worker.build(control.DEFAULT_CONFIG)
     assert (state / "worker/mcp.json").read_text() == mine
+
+
+def test_settings_carry_memory_excludes_and_the_compact_window(monkeypatch):
+    monkeypatch.setenv("HOME", "/Users/x")
+    config = {
+        **control.DEFAULT_CONFIG,
+        "worker_memory_excludes": ["~/.claude/CLAUDE.md", "**/.claude/rules/learning.md"],
+        "worker_compact_window": 200000,
+    }
+    out = worker.settings(config, "cc_tap_guard")
+    assert out["claudeMdExcludes"] == ["/Users/x/.claude/CLAUDE.md", "**/.claude/rules/learning.md"]
+    assert out["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "200000"
+    plain = worker.settings(dict(control.DEFAULT_CONFIG), "cc_tap_guard")
+    assert "claudeMdExcludes" not in plain and "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in plain["env"]
