@@ -1100,9 +1100,15 @@ def test_close_live_session_stops_its_process_first(closing, monkeypatch, tmp_pa
     monkeypatch.setitem(SESSIONS[0], "status_bucket", "completed")
     monkeypatch.setitem(SESSIONS[0], "external_metadata", {})
     (tmp_path / "links.json").write_text(json.dumps({"01A": "/p/-w-infra/local-9.jsonl"}))
+    seen = []
+    monkeypatch.setattr(
+        server.control, "find_background_id", lambda cfg, local, title: seen.append(local) or "e1e77810"
+    )
     out = tool("close_session", {"sid": "01A", "reason": "done"})
     assert out["process"] == "stopped"
-    assert closing.stopped == ["local-9"]
+    # claude stop gets the short background ID, looked up through the transcript's ID.
+    assert seen == ["local-9"]
+    assert closing.stopped == ["e1e77810"]
     assert closing.archived == ["session_01A"]
 
 
