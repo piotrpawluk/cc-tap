@@ -227,6 +227,21 @@ Poza makrami zostają: przekazywanie decyzji Petera do działającej sesji (zwyk
 
 `tagged()` nie dodaje znacznika nadawcy przed wiadomością zaczynającą się od `/`, bo polecenie musi stać na początku (zrobione na gałęzi).
 
+### B5. Notatki środowiskowe
+
+Krótkie sesje nie mają wiedzy, którą długie zbierały po drodze: gdzie leżą dane konta testowego, jak dojść do logów, jak pisać do Jiry. 4 grudnia sesja wdrażająca na QA wróciła z `partial`, bo stanęła na trzech takich rzeczach, a wcześniej tego samego dnia inne sesje odkrywały je od zera.
+
+- Plik `~/.cc-tap/notes/env.md` (klucz `env_notes_file`) jest dołączany do stylu odpowiedzi każdej sesji roboczej, po zasadach stałych. Obejmuje `start_session` i `handoff_session`. Działające sesje zostają przy tym, z czym wystartowały.
+- Limit rozmiaru: `env_notes_max_bytes`, domyślnie 4096. Plik ponad limit jest ucinany na końcu linii, a `cc_tap setup` wypisuje ostrzeżenie.
+- Notatki zawierają fakty i miejsca, w których leżą sekrety (ścieżka pliku, nazwa zmiennej), nigdy wartości. Wartość wyglądająca na sekret jest maskowana przed dołączeniem, a `cc_tap setup` wypisuje ostrzeżenie.
+- Sesja dostaje regułę: wartości sekretów czyta tam, gdzie wskazują notatki, używa i nigdy nie wypisuje; nieaktualny fakt zgłasza w raporcie kluczem `stale=`.
+- `note_env(section, text)` ustawia treść jednej sekcji (`## nazwa`): tworzy ją, zastępuje albo, przy pustym tekście, usuwa. Odmawia, gdy wynik przekroczyłby limit albo zawierał wartość wyglądającą na sekret. Każde wywołanie trafia do audytu ze skrótem treści, bez treści.
+- Treść notatek, tak jak zasady i makra, nie trafia do repozytorium.
+
+Jira: sesja, która nie może sama dodać komentarza, zapisuje gotowy tekst w pliku scratch i podaje go w raporcie kluczem `jira=`; orkiestrator publikuje komentarz. Jedna droga dostępu do Jiry dla wszystkich sesji (konektor albo token CLI) jest do ustalenia z Peterem.
+
+Pamięć automatyczna pozostaje wyłączona (decyzja 3). Notatki ją zastępują w zakresie wiedzy o środowisku i mają jednego autora, którego wpisy są audytowane.
+
 ## Sprawdzenia przez mostek
 
 Wykonane 4 grudnia na Claude Code 2.1.336.

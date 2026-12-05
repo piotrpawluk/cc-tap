@@ -672,3 +672,15 @@ def test_parse_report_loose_finds_the_line_in_a_squeezed_preview():
         "text": "Scratch directory noted",
     }
     assert control.parse_report("The R: value is done", loose=True) is None
+
+
+def test_parse_report_keeps_stale_and_jira_keys():
+    report = control.parse_report(
+        "R: partial | stale=VM address moved to 10.0.0.9 | jira=~/s/c.md | Deployed."
+    )
+    assert report == {
+        "state": "partial",
+        "stale": "VM address moved to 10.0.0.9",
+        "jira": "~/s/c.md",
+        "text": "Deployed.",
+    }

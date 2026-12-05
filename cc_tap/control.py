@@ -51,6 +51,10 @@ DEFAULT_CONFIG = {
     "cache_ttl_s": 3600,
     # A message to an idle session past that lifetime gets a note when its context is larger.
     "cold_ctx_warn_k": 60,
+    # Facts about the environment every worker session is told at its start ('' = notes/env.md
+    # in the state directory), and how large that file may get.
+    "env_notes_file": "",
+    "env_notes_max_bytes": 4096,
     # Memory files (CLAUDE.md, rules) worker sessions do not load: paths or globs, ~ allowed.
     "worker_memory_excludes": [],
     # Above this many tokens a worker session compacts its context; 0 leaves Claude Code's default.

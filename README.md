@@ -79,6 +79,7 @@ the app is quit.
 | `wait_any` | Wait for the first of one or several sessions to end its turn or start waiting for the user |
 | `interrupt_session` | Ask a session to stop its current turn (experimental; does not clear a permission prompt) |
 | `handoff_session` | Close a session and start a fresh one in the same directory, by default after the old one wrote a handoff note: the way to clear context or change model |
+| `note_env` | Set one section of the environment notes that every new worker session is told |
 | `close_session` | Stop the process of one or several idle, offline or failed sessions, archive them, and return the messages they never read |
 
 Three diagnostic tools (`get_session_events`, `list_sessions_raw`, `probe_events`) are offered only
@@ -113,10 +114,11 @@ starts. It rebuilds itself when cc-tap, the configuration, the rules or a macro 
 | `settings.json` | The guard hook and its allow and deny rules, `Stop` and `Notification` hooks that tell cc-tap when a turn ends or waits for approval, the reply style, auto memory and prompt suggestions off, a cheaper model for subagents, optional memory-file exclusions and compact window |
 | Reply style | A terse style for a reader that is a model, with the report line as its contract, followed by your standing rules |
 | Standing rules | `~/.cc-tap/rules.md`: rules that hold in every worker session, given once at its start instead of in every message. Created from a template on first run; yours to edit |
+| Environment notes | `~/.cc-tap/notes/env.md`: facts a fresh session would otherwise have to find out again (where QA, logs and credentials are reached), at most `env_notes_max_bytes`. They name where a secret is kept, never its value; the orchestrator updates them with `note_env` |
 | Macros | `~/.cc-tap/macros/<name>.md` (or `<name>/SKILL.md`): repeatable procedures, loaded as skills and called with a message `/cc-tap-worker:<name> <arguments>` |
 | `mcp.json` | The MCP servers worker sessions get. Empty by default: every server's tool descriptions cost context in every session |
 
-Rules and macros describe your own process and may name hosts, projects and accounts, so they
+Rules, notes and macros describe your own process and may name hosts, projects and accounts, so they
 live in `~/.cc-tap/`, not in this repository.
 
 ### Model and effort
@@ -179,6 +181,7 @@ Optional `~/.cc-tap/config.json`; every key has a default.
 | `subagent_model` | `haiku` | Model for the workers' subagents |
 | `cache_ttl_s` | `3600` | After this idle time a session is `cold` |
 | `cold_ctx_warn_k` | `60` | Context size above which a message to a cold session gets a cost note |
+| `env_notes_file`, `env_notes_max_bytes` | `~/.cc-tap/notes/env.md`, `4096` | The environment notes and their size limit |
 | `worker_memory_excludes` | `[]` | Memory files worker sessions do not load |
 | `worker_compact_window` | `200000` | Tokens at which worker sessions compact; `0` leaves the default |
 | `claude_bin`, `start_with_remote_control`, `session_settings_file` | | How sessions are launched |

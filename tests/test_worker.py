@@ -89,3 +89,44 @@ def test_settings_carry_memory_excludes_and_the_compact_window(monkeypatch):
         worker.settings(dict(control.DEFAULT_CONFIG), "x")["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]
         == "200000"
     )
+
+
+def notes_config(tmp_path, **extra):
+    return {**control.DEFAULT_CONFIG, "env_notes_file": str(tmp_path / "env.md"), **extra}
+
+
+def test_environment_notes_are_added_to_the_reply_style(tmp_path, monkeypatch):
+    monkeypatch.setenv("CC_TAP_STATE_DIR", str(tmp_path / "state"))
+    config = notes_config(tmp_path)
+    (tmp_path / "env.md").write_text("## Logs\n\nGrafana only through the VM tunnel.\n")
+    style = worker._files(config)["plugin/output-styles/worker.md"]
+    assert "Grafana only through the VM tunnel." in style
+    assert "stale=" in style and "never print or repeat it" in style
+
+
+def test_notes_never_carry_a_secret_or_more_than_the_limit(tmp_path):
+    config = notes_config(tmp_path, env_notes_max_bytes=200)
+    (tmp_path / "env.md").write_text("## QA\n\npassword=hunter2secret\n" + "x" * 50 + "\n" + "y" * 300 + "\n")
+    notes, warnings = worker.read_notes(config)
+    assert "hunter2secret" not in notes and "y" not in notes and len(notes.encode()) <= 200
+    assert len(warnings) == 2
+
+
+def test_set_note_adds_replaces_and_removes_a_section(tmp_path):
+    config = notes_config(tmp_path)
+    assert worker.set_note(config, "Logs", "VM address is in ~/vm.txt") == "added"
+    assert worker.set_note(config, "QA", "One actor per account.") == "added"
+    assert worker.set_note(config, "logs", "VM address is in ~/vm2.txt") == "replaced"
+    text = (tmp_path / "env.md").read_text()
+    assert "vm2.txt" in text and "vm.txt" not in text and "One actor per account." in text
+    assert worker.set_note(config, "QA", "") == "removed"
+    assert "One actor" not in (tmp_path / "env.md").read_text()
+
+
+def test_set_note_refuses_secrets_and_overlong_notes(tmp_path):
+    config = notes_config(tmp_path, env_notes_max_bytes=100)
+    with pytest.raises(ValueError, match="secret"):
+        worker.set_note(config, "QA", "password=hunter2secret")
+    with pytest.raises(ValueError, match="limit"):
+        worker.set_note(config, "QA", "z" * 200)
+    assert not (tmp_path / "env.md").exists()

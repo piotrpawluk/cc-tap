@@ -15,6 +15,7 @@ from pathlib import Path
 
 from cc_tap import guard
 from cc_tap._version import __version__
+from cc_tap.redact import redact_text
 from cc_tap.tail import state_path
 
 PLUGIN = "cc-tap-worker"
@@ -48,9 +49,29 @@ what is left), blocked (you cannot go on without the orchestrator), need_peter (
 or an action of Peter's is needed), failed (the attempt did not work).
 The sentence is required. Keys are optional and stand before it; use only those that apply:
 mr (full URL), branch, pipeline, qa, stg, file (path of a longer result), next (what should
-happen next).
+happen next), stale (a fact from the environment notes that turned out wrong, and what is
+true instead), jira (path of a file with a ready Jira comment you could not post yourself).
 Example:
 R: need_peter | mr=https://gitlab.example.com/g/p/-/merge_requests/12 | next=merge | Tests pass.
+"""
+
+NOTES_INTRO = """# Environment notes
+
+Facts about this environment, kept by the orchestrator. Use them instead of finding the
+same things out again. They name where credentials are kept, never their values: read a
+value where the notes point, use it, and never print or repeat it. If a fact here turns
+out to be wrong, say so in the report line with stale=.
+"""
+
+NOTES_TEMPLATE = """## QA
+
+## Logs
+
+## Deployments
+
+## Jira
+
+## Branches
 """
 
 RULES_TEMPLATE = """# Standing rules for worker sessions
@@ -80,6 +101,78 @@ def rules_path() -> Path:
 
 def macros_dir() -> Path:
     return state_path("macros")
+
+
+def notes_path(config: dict) -> Path:
+    custom = str(config.get("env_notes_file") or "")
+    return Path(os.path.expanduser(custom)) if custom else state_path("notes") / "env.md"
+
+
+def notes_limit(config: dict) -> int:
+    return int(config.get("env_notes_max_bytes") or 4096)
+
+
+def notes_problems(text: str, config: dict) -> list[str]:
+    """Why a text may not be the environment notes: too long, or it holds a secret's value."""
+    problems = []
+    size = len(text.encode())
+    if size > notes_limit(config):
+        problems.append(f"{size} bytes, over the limit of {notes_limit(config)}")
+    if redact_text(text) != text:
+        problems.append("holds what looks like a secret; notes say where a secret is kept, not its value")
+    return problems
+
+
+def read_notes(config: dict) -> tuple[str, list[str]]:
+    """The notes as worker sessions get them, and what had to be done to them.
+
+    A value that looks like a secret is masked and a file over the limit is cut at a line
+    end: neither may reach a session, and neither may stop sessions from starting.
+    """
+    path = notes_path(config)
+    try:
+        text = path.read_text()
+    except OSError:
+        return "", []
+    warnings = notes_problems(text, config)
+    text = redact_text(text)
+    limit = notes_limit(config)
+    if len(text.encode()) > limit:
+        text = text.encode()[:limit].decode(errors="ignore")
+        text = text[: text.rfind("\n") + 1]
+    return text.strip(), warnings
+
+
+def set_note(config: dict, section: str, text: str) -> str:
+    """Replace the body of one `## section` of the notes (created if missing; removed if
+    the text is empty). Returns 'added', 'replaced' or 'removed'; raises ValueError if the
+    result would be too long or hold a secret."""
+    section = " ".join(section.split()).lstrip("# ")
+    if not section:
+        raise ValueError("section is empty")
+    path = notes_path(config)
+    current = path.read_text() if path.is_file() else ""
+    lines = current.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.strip().lower() == f"## {section}".lower()), None)
+    body = [f"## {section}", "", *text.strip().splitlines(), ""] if text.strip() else []
+    if start is None:
+        if not body:
+            return "removed"
+        outcome = "added"
+        lines = [*lines, *([""] if lines and lines[-1].strip() else []), *body]
+    else:
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+        outcome = "replaced" if body else "removed"
+        lines = [*lines[:start], *body, *lines[end:]]
+    result = "\n".join(lines).rstrip() + "\n"
+    problems = notes_problems(result, config)
+    if problems:
+        raise ValueError("; ".join(problems))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(result)
+    tmp.replace(path)
+    return outcome
 
 
 def guard_command() -> str:
@@ -144,6 +237,9 @@ def _files(config: dict) -> dict[str, str]:
         "description: Terse replies for an orchestrating model, ending with a report line\n"
         f"keep-coding-instructions: true\n---\n{STYLE_BODY}\n{rules}"
     )
+    notes, _ = read_notes(config)
+    if notes:
+        style = f"{style.rstrip()}\n\n{NOTES_INTRO}\n{notes}\n"
     files = {
         "settings.json": json.dumps(settings(config, guard_command()), indent=2) + "\n",
         "plugin/.claude-plugin/plugin.json": json.dumps({"name": PLUGIN, "version": __version__}) + "\n",
@@ -161,6 +257,9 @@ def build(config: dict) -> list[str]:
         rules_path().parent.mkdir(parents=True, exist_ok=True)
         rules_path().write_text(RULES_TEMPLATE)
     macros_dir().mkdir(parents=True, exist_ok=True)
+    if not notes_path(config).is_file():
+        notes_path(config).parent.mkdir(parents=True, exist_ok=True)
+        notes_path(config).write_text(NOTES_TEMPLATE)
     files = _files(config)
     changed = []
     for relative, content in files.items():

@@ -1927,7 +1927,12 @@ can be called by name: /cc-tap-worker:<name> <arguments>. Available: {macros}.
 Built-in commands (/compact, /clear, /model, /effort) do not run when sent this way.
 
 Standing rules (merge, production, scratch files) are in every worker's instructions
-already; do not repeat them in messages. Write to sessions in English; write to Peter in
+already; do not repeat them in messages. So are the environment notes: where QA, logs,
+credentials and Jira are reached. When a report carries stale=, or Peter gives a new fact
+about the environment, record it with note_env(section, text) so the next session knows;
+running sessions keep what they started with. Notes say where a secret is kept, never its
+value. A report with jira=<file> means the session could not post to Jira: post the
+comment from that file yourself. Write to sessions in English; write to Peter in
 his language.
 
 Limits that hold whatever you send: production deploys and merges are Peter's; cc-tap has
@@ -1955,6 +1960,39 @@ def hidden_tools(config: dict) -> list[str]:
     if not config.get("debug_tools"):
         hidden += DEBUG_TOOLS
     return hidden
+
+
+def _note_env(section: str, text: str) -> str:
+    config = control.load_config()
+    try:
+        outcome = worker.set_note(config, section, text)
+    except ValueError as e:
+        model.audit("note_env", "", f"{section} {control.digest(text)}", f"refused: {e}")
+        raise ToolError(
+            "invalid_argument", f"Not saved: {e}.", "Shorten it, or name where the secret is kept instead."
+        ) from e
+    model.audit("note_env", "", f"{section} {control.digest(text)}", outcome)
+    notes, _ = worker.read_notes(config)
+    return _dumps(
+        {
+            "section": section,
+            "result": outcome,
+            "bytes": len(notes.encode()),
+            "limit": worker.notes_limit(config),
+        }
+    )
+
+
+@mcp.tool()
+async def note_env(section: str, text: str) -> str:
+    """Set one section of the environment notes that every new worker session is told.
+
+    Args:
+        section: Heading of the section, e.g. 'Logs'. Created if missing.
+        text: The section's new content: facts and where secrets are kept, never their values.
+            Empty removes the section.
+    """
+    return await asyncio.to_thread(_errors(_note_env, "note_env"), section, text)
 
 
 @mcp.tool()
@@ -1991,6 +2029,10 @@ def main():
             print(f"  wrote {name}")
         print(f"standing rules: {worker.rules_path()}")
         print(f"macros: {worker.macros_dir()} ({len(worker._macros())} found)")
+        notes, warnings = worker.read_notes(config)
+        print(f"environment notes: {worker.notes_path(config)} ({len(notes.encode())} bytes loaded)")
+        for warning in warnings:
+            print(f"  WARNING: {warning}")
         return
     COMPACT = bool(config.get("compact_results"))
     remove = getattr(mcp, "remove_tool", None)  # absent in older versions of the MCP library
