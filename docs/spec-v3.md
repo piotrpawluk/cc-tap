@@ -232,7 +232,7 @@ Poza makrami zostają: przekazywanie decyzji Petera do działającej sesji (zwyk
 Krótkie sesje nie mają wiedzy, którą długie zbierały po drodze: gdzie leżą dane konta testowego, jak dojść do logów, jak pisać do Jiry. 4 grudnia sesja wdrażająca na QA wróciła z `partial`, bo stanęła na trzech takich rzeczach, a wcześniej tego samego dnia inne sesje odkrywały je od zera.
 
 - Plik `~/.cc-tap/notes/env.md` (klucz `env_notes_file`) jest dołączany do stylu odpowiedzi każdej sesji roboczej, po zasadach stałych. Obejmuje `start_session` i `handoff_session`. Działające sesje zostają przy tym, z czym wystartowały.
-- Limit rozmiaru: `env_notes_max_bytes`, domyślnie 4096. Plik ponad limit jest ucinany na końcu linii, a `cc_tap setup` wypisuje ostrzeżenie.
+- Limit rozmiaru: `env_notes_max_bytes`, domyślnie 8192. Plik ponad limit jest ucinany na końcu linii, a `cc_tap setup` wypisuje ostrzeżenie.
 - Notatki zawierają fakty i miejsca, w których leżą sekrety (ścieżka pliku, nazwa zmiennej), nigdy wartości. Wartość wyglądająca na sekret jest maskowana przed dołączeniem, a `cc_tap setup` wypisuje ostrzeżenie.
 - Sesja dostaje regułę: wartości sekretów czyta tam, gdzie wskazują notatki, używa i nigdy nie wypisuje; nieaktualny fakt zgłasza w raporcie kluczem `stale=`.
 - `note_env(section, text)` ustawia treść jednej sekcji (`## nazwa`): tworzy ją, zastępuje albo, przy pustym tekście, usuwa. Odmawia, gdy wynik przekroczyłby limit albo zawierał wartość wyglądającą na sekret. Każde wywołanie trafia do audytu ze skrótem treści, bez treści.
@@ -252,6 +252,18 @@ Polecenie potrafi tylko te cztery rzeczy. Poświadczenia bierze ze zmiennych `JI
 Gdy mimo to zapis się nie uda, sesja zapisuje gotowy komentarz w pliku scratch i podaje go w raporcie kluczem `jira=`; orkiestrator publikuje go swoim konektorem.
 
 Pamięć automatyczna pozostaje wyłączona (decyzja 3). Notatki ją zastępują w zakresie wiedzy o środowisku i mają jednego autora, którego wpisy są audytowane.
+
+### B7. Pliki z sekretami i skrypty pomocnicze
+
+Notatki mówią, gdzie leży sekret; ten rozdział określa, jak sesja może go użyć, nie pokazując go.
+
+- **Katalog `~/.cc-tap/secrets/`**: pliki z liniami `NAZWA=wartość`, zakładane przez Petera (`chmod 600`). Sesja używa ich tylko jako `source <plik>` w tym samym poleceniu, które potrzebuje wartości.
+- **Guard odmawia** (reguła `secrets-file`) każdego innego polecenia, w którym pojawia się ścieżka katalogu: `cat`, `grep`, `cp`, `ls`, przekierowanie, także wewnątrz `sh -c`. Narzędzia `Read` i `Edit` mają na ten katalog reguły `deny`.
+- **Guard odmawia** (reguła `secrets-print`) polecenia, które wczytuje plik sekretów i zarazem wypisuje jego zmienne (`echo $NAZWA`, `printf`, `cat`), całe środowisko (`env`, `printenv`, `set`, `export -p`, `declare`) albo włącza śledzenie (`set -x`, `bash -x`).
+- **Maskowanie**: wartości z tych plików są zastępowane znacznikiem w każdym tekście, który cc-tap przekazuje dalej (wyniki narzędzi, raporty z haka `Stop`, audyt). Nie dotyczy to zmiennych o nazwach kończących się na `_USER`, `_USERNAME`, `_LOGIN`, `_URL`, `_HOST` ani wartości krótszych niż 6 znaków.
+- **Katalog `~/.cc-tap/bin/`**: skrypty pomocnicze Petera (np. tunel do Grafany, zapytanie do Loki). Sesja uruchamia je bez pytania; polecenie, które wymienia ten katalog inaczej niż jako uruchamiany program, pyta Petera (reguła `helper-scripts`), a `Edit` ma regułę `deny`.
+
+Ograniczenie: guard czyta tekst polecenia, nie śledzi powłoki. Sesja, która najpierw przejdzie do katalogu, a potem odczyta plik ścieżką względną, albo wypisze zmienną w osobnym skrypcie, ominie reguły; wtedy działa już tylko maskowanie po stronie cc-tap, a w transkrypcie na Macu wartość zostaje. Limit notatek podniesiony do 8192 bajtów.
 
 ## Sprawdzenia przez mostek
 

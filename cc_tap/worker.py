@@ -13,7 +13,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from cc_tap import guard
+from cc_tap import guard, secrets
 from cc_tap._version import __version__
 from cc_tap.redact import redact_text
 from cc_tap.tail import state_path
@@ -59,8 +59,11 @@ NOTES_INTRO = """# Environment notes
 
 Facts about this environment, kept by the orchestrator. Use them instead of finding the
 same things out again. They name where credentials are kept, never their values: read a
-value where the notes point, use it, and never print or repeat it. If a fact here turns
-out to be wrong, say so in the report line with stale=.
+value where the notes point, use it, and never print or repeat it. A file under
+{secrets} is used only as `source <file>` at the start of the command that needs its
+variables; reading or printing it is blocked. Scripts under {helpers} run without
+approval; do not change them. If a fact here turns out to be wrong, say so in the report
+line with stale=.
 """
 
 NOTES_TEMPLATE = """## QA
@@ -109,7 +112,7 @@ def notes_path(config: dict) -> Path:
 
 
 def notes_limit(config: dict) -> int:
-    return int(config.get("env_notes_max_bytes") or 4096)
+    return int(config.get("env_notes_max_bytes") or 8192)
 
 
 def notes_problems(text: str, config: dict) -> list[str]:
@@ -246,7 +249,8 @@ def _files(config: dict) -> dict[str, str]:
     )
     notes, _ = read_notes(config)
     if notes:
-        style = f"{style.rstrip()}\n\n{NOTES_INTRO}\n{notes}\n"
+        intro = NOTES_INTRO.format(secrets=secrets.secrets_dir(), helpers=secrets.helpers_dir())
+        style = f"{style.rstrip()}\n\n{intro}\n{notes}\n"
     files = {
         "settings.json": json.dumps(settings(config, guard_command()), indent=2) + "\n",
         "plugin/.claude-plugin/plugin.json": json.dumps({"name": PLUGIN, "version": __version__}) + "\n",

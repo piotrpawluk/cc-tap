@@ -128,6 +128,16 @@ live in `~/.cc-tap/`, not in this repository.
 It reads `JIRA_USERNAME` and `JIRA_API_TOKEN` from the environment or from `~/.zshrc`, so the
 token never appears on a command line. Set `jira_base_url` in the configuration to enable it.
 
+### Secrets and helper scripts
+
+Files under `~/.cc-tap/secrets/` hold `NAME=value` lines that sessions may use but not show.
+A session uses one as `source <file> && <command>`. The guard denies any other command that
+names the directory, and any command that sources a file and prints its variables, dumps the
+environment or turns tracing on; `Read` and `Edit` are denied there too. The values are masked
+in everything cc-tap passes on. Scripts under `~/.cc-tap/bin/` run without approval and cannot
+be changed by a session without asking. The guard reads command text, so this is a barrier
+against accidents, not a sandbox.
+
 ### Model and effort
 
 `start_session` takes `model` (`haiku`, `sonnet`, `opus`, `fable`) and `effort` (`low`, `medium`,
@@ -189,7 +199,7 @@ Optional `~/.cc-tap/config.json`; every key has a default.
 | `cache_ttl_s` | `3600` | After this idle time a session is `cold` |
 | `cold_ctx_warn_k` | `60` | Context size above which a message to a cold session gets a cost note |
 | `jira_base_url` | empty | Jira site for `cc_tap_jira`; empty leaves the command off |
-| `env_notes_file`, `env_notes_max_bytes` | `~/.cc-tap/notes/env.md`, `4096` | The environment notes and their size limit |
+| `env_notes_file`, `env_notes_max_bytes` | `~/.cc-tap/notes/env.md`, `8192` | The environment notes and their size limit |
 | `worker_memory_excludes` | `[]` | Memory files worker sessions do not load |
 | `worker_compact_window` | `200000` | Tokens at which worker sessions compact; `0` leaves the default |
 | `claude_bin`, `start_with_remote_control`, `session_settings_file` | | How sessions are launched |
