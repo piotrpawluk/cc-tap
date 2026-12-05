@@ -238,7 +238,18 @@ Krótkie sesje nie mają wiedzy, którą długie zbierały po drodze: gdzie leż
 - `note_env(section, text)` ustawia treść jednej sekcji (`## nazwa`): tworzy ją, zastępuje albo, przy pustym tekście, usuwa. Odmawia, gdy wynik przekroczyłby limit albo zawierał wartość wyglądającą na sekret. Każde wywołanie trafia do audytu ze skrótem treści, bez treści.
 - Treść notatek, tak jak zasady i makra, nie trafia do repozytorium.
 
-Jira: sesja, która nie może sama dodać komentarza, zapisuje gotowy tekst w pliku scratch i podaje go w raporcie kluczem `jira=`; orkiestrator publikuje komentarz. Jedna droga dostępu do Jiry dla wszystkich sesji (konektor albo token CLI) jest do ustalenia z Peterem.
+### B6. Jira z sesji roboczej
+
+Sesje robocze nie mają serwerów MCP (decyzja 2), więc konektor Atlassiana nie jest w nich dostępny, a `curl` z tokenem wymagał zgody przy każdym wywołaniu. Jedną drogą dostępną zawsze jest polecenie `cc_tap_jira`, instalowane razem z cc-tap:
+
+- `cc_tap_jira get KEY`: tytuł, status, etykiety i dostępne przejścia;
+- `cc_tap_jira comment KEY --file plik` (albo `--text`);
+- `cc_tap_jira label KEY --add x --remove y`;
+- `cc_tap_jira transition KEY "status albo nazwa przejścia" --field "Nazwa pola=wartość" --file plik-z-komentarzem`.
+
+Polecenie potrafi tylko te cztery rzeczy. Poświadczenia bierze ze zmiennych `JIRA_USERNAME` i `JIRA_API_TOKEN`: ze środowiska, a gdy sesja w tle ich nie odziedziczyła, z `~/.zshrc`. Token nie pojawia się w wierszu poleceń ani w transkrypcie. Adres Jiry podaje klucz `jira_base_url` w konfiguracji; dopiero gdy jest ustawiony, ustawienia sesji dostają regułę zezwalającą na `cc_tap_jira` bez pytania. Przejście, które wymaga pól, kończy się błędem z ich listą zamiast zgadywania. Zmiany trafiają do audytu.
+
+Gdy mimo to zapis się nie uda, sesja zapisuje gotowy komentarz w pliku scratch i podaje go w raporcie kluczem `jira=`; orkiestrator publikuje go swoim konektorem.
 
 Pamięć automatyczna pozostaje wyłączona (decyzja 3). Notatki ją zastępują w zakresie wiedzy o środowisku i mają jednego autora, którego wpisy są audytowane.
 

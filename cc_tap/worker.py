@@ -181,9 +181,16 @@ def guard_command() -> str:
     return str(beside) if beside.exists() else (shutil.which("cc_tap_guard") or "cc_tap_guard")
 
 
+def jira_command() -> str:
+    return str(Path(guard_command()).with_name("cc_tap_jira"))
+
+
 def settings(config: dict, command: str) -> dict:
     """The guard's rules and hooks plus what makes a session cheap to run and to read."""
     out = guard.settings(config, command)
+    if config.get("jira_base_url"):
+        # One way into Jira that needs no approval: read, comment, label, change status.
+        out["permissions"]["allow"].append(f"Bash({jira_command()} *)")
     # The session's own hooks tell cc-tap when a turn ends and when it waits for approval.
     hook = {"type": "command", "command": command, "timeout": 10}
     out["hooks"]["Stop"] = [{"hooks": [hook]}]

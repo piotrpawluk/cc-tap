@@ -121,6 +121,13 @@ starts. It rebuilds itself when cc-tap, the configuration, the rules or a macro 
 Rules, notes and macros describe your own process and may name hosts, projects and accounts, so they
 live in `~/.cc-tap/`, not in this repository.
 
+### Jira
+
+`cc_tap_jira` gives worker sessions one way into Jira that needs no approval and no MCP server:
+`get KEY`, `comment KEY --file f`, `label KEY --add x`, `transition KEY "Status" --field "Name=value"`.
+It reads `JIRA_USERNAME` and `JIRA_API_TOKEN` from the environment or from `~/.zshrc`, so the
+token never appears on a command line. Set `jira_base_url` in the configuration to enable it.
+
 ### Model and effort
 
 `start_session` takes `model` (`haiku`, `sonnet`, `opus`, `fable`) and `effort` (`low`, `medium`,
@@ -181,6 +188,7 @@ Optional `~/.cc-tap/config.json`; every key has a default.
 | `subagent_model` | `haiku` | Model for the workers' subagents |
 | `cache_ttl_s` | `3600` | After this idle time a session is `cold` |
 | `cold_ctx_warn_k` | `60` | Context size above which a message to a cold session gets a cost note |
+| `jira_base_url` | empty | Jira site for `cc_tap_jira`; empty leaves the command off |
 | `env_notes_file`, `env_notes_max_bytes` | `~/.cc-tap/notes/env.md`, `4096` | The environment notes and their size limit |
 | `worker_memory_excludes` | `[]` | Memory files worker sessions do not load |
 | `worker_compact_window` | `200000` | Tokens at which worker sessions compact; `0` leaves the default |

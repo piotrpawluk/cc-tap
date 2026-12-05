@@ -51,6 +51,8 @@ DEFAULT_CONFIG = {
     "cache_ttl_s": 3600,
     # A message to an idle session past that lifetime gets a note when its context is larger.
     "cold_ctx_warn_k": 60,
+    # Base URL of the Jira site the cc_tap_jira command talks to, e.g. https://example.atlassian.net.
+    "jira_base_url": "",
     # Facts about the environment every worker session is told at its start ('' = notes/env.md
     # in the state directory), and how large that file may get.
     "env_notes_file": "",

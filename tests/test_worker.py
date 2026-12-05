@@ -130,3 +130,10 @@ def test_set_note_refuses_secrets_and_overlong_notes(tmp_path):
     with pytest.raises(ValueError, match="limit"):
         worker.set_note(config, "QA", "z" * 200)
     assert not (tmp_path / "env.md").exists()
+
+
+def test_jira_command_is_allowed_only_when_a_site_is_configured():
+    without = worker.settings(dict(control.DEFAULT_CONFIG), "/v/bin/cc_tap_guard")
+    assert not [rule for rule in without["permissions"]["allow"] if "cc_tap_jira" in rule]
+    config = {**control.DEFAULT_CONFIG, "jira_base_url": "https://example.atlassian.net"}
+    assert any(r.endswith("cc_tap_jira *)") for r in worker.settings(config, "x")["permissions"]["allow"])
