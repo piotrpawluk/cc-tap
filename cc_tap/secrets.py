@@ -69,20 +69,25 @@ _state_cache: dict = {"stamp": None, "values": []}
 _MIN_STATE_VALUE = 16  # cookie and storage values shorter than this are flags, not tokens
 
 
-def _values(node, found: set) -> None:
+_PLAIN_KEYS = {"name", "domain", "path", "origin", "url", "samesite", "localstorage", "key"}
+
+
+def _values(node, found: set, key: str = "") -> None:
+    """Collect the strings of a state file that can be tokens: long, and not a name or an address."""
     if isinstance(node, dict):
-        for key, item in node.items():
-            if key == "value" and isinstance(item, str) and len(item) >= _MIN_STATE_VALUE:
-                found.add(item)
-            else:
-                _values(item, found)
+        for name, item in node.items():
+            _values(item, found, str(name).lower())
     elif isinstance(node, list):
         for item in node:
-            _values(item, found)
+            _values(item, found, key)
+    elif isinstance(node, str) and len(node) >= _MIN_STATE_VALUE:
+        address = node.startswith(("http://", "https://"))
+        if key not in _PLAIN_KEYS and not address:
+            found.add(node)
 
 
 def state_values() -> list[str]:
-    """Every `value` in the JSON files of the run directory: cookies and stored tokens."""
+    """Every long string in the JSON files of the run directory, bar names and addresses."""
     root = run_dir()
     try:
         files = sorted(p for p in root.iterdir() if p.suffix == ".json" and p.is_file())

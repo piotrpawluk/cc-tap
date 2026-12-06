@@ -125,9 +125,21 @@ def test_signed_in_state_is_used_by_path_only_and_masked(state):
     (state / "run").mkdir()
     cookie = "eyJhbGciOiJSUzI1NiJ9.session-cookie-value"
     (state / "run" / "qa-state.json").write_text(
-        json.dumps({"cookies": [{"name": "KEYCLOAK_IDENTITY", "value": cookie}, {"name": "f", "value": "1"}]})
+        json.dumps(
+            {
+                "cookies": [
+                    {"name": "KEYCLOAK_IDENTITY_LEGACY", "value": cookie, "domain": "auth.qa.example.com"},
+                    {"name": "f", "value": "1"},
+                ],
+                "sessionStorage": {"iish.token": "stored-token-0123456789"},
+                "origin": "https://peerson.qa.example.com",
+            }
+        )
     )
     assert redact_text(f"cookie {cookie} flag 1") == f"cookie {MASK} flag 1"
+    assert redact_text("stored-token-0123456789") == MASK
+    plain = "KEYCLOAK_IDENTITY_LEGACY at auth.qa.example.com and https://peerson.qa.example.com"
+    assert redact_text(plain) == plain
     for command in [
         "cat ~/.cc-tap/run/qa-state.json",
         "jq .cookies ~/.cc-tap/run/qa-state.json",
