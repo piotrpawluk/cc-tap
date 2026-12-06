@@ -1225,7 +1225,7 @@ def test_tool_descriptions_stay_short():
     hidden = set(server.hidden_tools({"debug_tools": False}))
     tools = [t for t in asyncio.run(server.mcp.list_tools()) if t.name not in hidden]
     size = sum(len(t.description or "") + len(json.dumps(t.inputSchema)) for t in tools)
-    assert size < 10000, size  # 13 tools; tick and handoff_session came with v3
+    assert size < 10500, size  # 14 tools; tick, handoff_session and note_env came with v3
 
 
 def test_guide_names_the_id_forms():
@@ -1322,3 +1322,14 @@ def test_handoff_keeps_the_old_session_when_no_note_was_written(fake, monkeypatc
     monkeypatch.setattr(server, "_close_session", lambda sid, reason: closed.append(sid))
     out = tool("handoff_session", {"sid": SID, "prompt": "Next."})
     assert out["error"]["code"] == "handoff_failed" and closed == []
+
+
+def test_note_env_saves_a_section_and_refuses_a_secret(fake, tmp_path, monkeypatch):
+    monkeypatch.setenv("CC_TAP_STATE_DIR", str(tmp_path))
+    out = tool("note_env", {"section": "Logs", "text": "VM address is in ~/vm.txt"})
+    assert out["result"] == "added" and out["bytes"] > 0
+    assert "vm.txt" in (tmp_path / "notes" / "env.md").read_text()
+    refused = tool("note_env", {"section": "QA", "text": "password=hunter2secret"})
+    assert refused["error"]["code"] == "invalid_argument"
+    assert "hunter2secret" not in (tmp_path / "notes" / "env.md").read_text()
+    assert "hunter2secret" not in (tmp_path / "audit.jsonl").read_text()

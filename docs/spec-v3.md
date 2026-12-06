@@ -69,6 +69,7 @@ Kontrakt wymusza styl odpowiedzi z części B. cc-tap nie zmusza sesji do popraw
 - Pierwsze wywołanie nie ma z czym porównać: zwraca `first: true` oraz tylko `waiting`, `errors`, `running` i `cold`. `running` i `cold` pojawiają się potem tylko wtedy, gdy ich skład się zmienił.
 - Treść `report` w `done` pochodzi z pliku zapisanego przez hook `Stop` (A8); gdy go nie ma, z podglądu ostatniej wiadomości. Sesja bez linii raportu dostaje `preview` (ostatnie 300 znaków).
 - cc-tap trzyma 20 ostatnich kursorów. Gdy sesja skończyła kilka tur od wskazanego kursora, `done` podaje tylko ostatnią.
+- Kursor bez `since` jest wspólny dla wszystkich rozmów korzystających z cc-tap. Druga rozmowa (np. testowa) zaczyna od `tick(since="now")` i dalej podaje własny kursor: wywołanie z `since` nie przesuwa wspólnego kursora, więc główny orkiestrator nie traci tur, które przeczytała inna rozmowa.
 - `board` zostaje do pełnego przeglądu na żądanie Petera.
 
 ### A4. Odchudzenie wyników
@@ -226,6 +227,44 @@ Poza makrami zostają: przekazywanie decyzji Petera do działającej sesji (zwyk
 **Treść makr i zasad nie trafia do repozytorium.** Repozytorium cc-tap jest publiczne, a procedury zawierają nazwy hostów, ścieżki projektów i nazwy kont testowych. Makra leżą w `~/.cc-tap/macros/` (plik `<nazwa>.md` albo `<nazwa>/SKILL.md`), zasady w `~/.cc-tap/rules.md`; `cc_tap setup` buduje z nich wtyczkę w `~/.cc-tap/worker/`. Makro wywołane wiadomością `/cc-tap-worker:<nazwa>` uruchamia model sesji przez narzędzie `Skill` (sprawdzenie 5), więc jest zwykłą turą z zadaniem. Repozytorium zawiera tylko szablony bez danych firmy.
 
 `tagged()` nie dodaje znacznika nadawcy przed wiadomością zaczynającą się od `/`, bo polecenie musi stać na początku (zrobione na gałęzi).
+
+### B5. Notatki środowiskowe
+
+Krótkie sesje nie mają wiedzy, którą długie zbierały po drodze: gdzie leżą dane konta testowego, jak dojść do logów, jak pisać do Jiry. 4 grudnia sesja wdrażająca na QA wróciła z `partial`, bo stanęła na trzech takich rzeczach, a wcześniej tego samego dnia inne sesje odkrywały je od zera.
+
+- Plik `~/.cc-tap/notes/env.md` (klucz `env_notes_file`) jest dołączany do stylu odpowiedzi każdej sesji roboczej, po zasadach stałych. Obejmuje `start_session` i `handoff_session`. Działające sesje zostają przy tym, z czym wystartowały.
+- Limit rozmiaru: `env_notes_max_bytes`, domyślnie 8192. Plik ponad limit jest ucinany na końcu linii, a `cc_tap setup` wypisuje ostrzeżenie.
+- Notatki zawierają fakty i miejsca, w których leżą sekrety (ścieżka pliku, nazwa zmiennej), nigdy wartości. Wartość wyglądająca na sekret jest maskowana przed dołączeniem, a `cc_tap setup` wypisuje ostrzeżenie.
+- Sesja dostaje regułę: wartości sekretów czyta tam, gdzie wskazują notatki, używa i nigdy nie wypisuje; nieaktualny fakt zgłasza w raporcie kluczem `stale=`.
+- `note_env(section, text)` ustawia treść jednej sekcji (`## nazwa`): tworzy ją, zastępuje albo, przy pustym tekście, usuwa. Odmawia, gdy wynik przekroczyłby limit albo zawierał wartość wyglądającą na sekret. Każde wywołanie trafia do audytu ze skrótem treści, bez treści.
+- Treść notatek, tak jak zasady i makra, nie trafia do repozytorium.
+
+### B6. Jira z sesji roboczej
+
+Sesje robocze nie mają serwerów MCP (decyzja 2), więc konektor Atlassiana nie jest w nich dostępny, a `curl` z tokenem wymagał zgody przy każdym wywołaniu. Jedną drogą dostępną zawsze jest polecenie `cc_tap_jira`, instalowane razem z cc-tap:
+
+- `cc_tap_jira get KEY`: tytuł, status, etykiety i dostępne przejścia;
+- `cc_tap_jira comment KEY --file plik` (albo `--text`);
+- `cc_tap_jira label KEY --add x --remove y`;
+- `cc_tap_jira transition KEY "status albo nazwa przejścia" --field "Nazwa pola=wartość" --file plik-z-komentarzem`.
+
+Polecenie potrafi tylko te cztery rzeczy. Poświadczenia bierze ze zmiennych `JIRA_USERNAME` i `JIRA_API_TOKEN`: ze środowiska, a gdy sesja w tle ich nie odziedziczyła, z `~/.zshrc`. Token nie pojawia się w wierszu poleceń ani w transkrypcie. Adres Jiry podaje klucz `jira_base_url` w konfiguracji; dopiero gdy jest ustawiony, ustawienia sesji dostają regułę zezwalającą na `cc_tap_jira` bez pytania. Przejście, które wymaga pól, kończy się błędem z ich listą zamiast zgadywania. Zmiany trafiają do audytu.
+
+Gdy mimo to zapis się nie uda, sesja zapisuje gotowy komentarz w pliku scratch i podaje go w raporcie kluczem `jira=`; orkiestrator publikuje go swoim konektorem.
+
+Pamięć automatyczna pozostaje wyłączona (decyzja 3). Notatki ją zastępują w zakresie wiedzy o środowisku i mają jednego autora, którego wpisy są audytowane.
+
+### B7. Pliki z sekretami i skrypty pomocnicze
+
+Notatki mówią, gdzie leży sekret; ten rozdział określa, jak sesja może go użyć, nie pokazując go.
+
+- **Katalog `~/.cc-tap/secrets/`**: pliki z liniami `NAZWA=wartość`, zakładane przez Petera (`chmod 600`). Sesja używa ich tylko jako `source <plik>` w tym samym poleceniu, które potrzebuje wartości.
+- **Guard odmawia** (reguła `secrets-file`) każdego innego polecenia, w którym pojawia się ścieżka katalogu: `cat`, `grep`, `cp`, `ls`, przekierowanie, także wewnątrz `sh -c`. Narzędzia `Read` i `Edit` mają na ten katalog reguły `deny`.
+- **Guard odmawia** (reguła `secrets-print`) polecenia, które wczytuje plik sekretów i zarazem wypisuje jego zmienne (`echo $NAZWA`, `printf`, `cat`), całe środowisko (`env`, `printenv`, `set`, `export -p`, `declare`) albo włącza śledzenie (`set -x`, `bash -x`).
+- **Maskowanie**: wartości z tych plików są zastępowane znacznikiem w każdym tekście, który cc-tap przekazuje dalej (wyniki narzędzi, raporty z haka `Stop`, audyt). Nie dotyczy to zmiennych o nazwach kończących się na `_USER`, `_USERNAME`, `_LOGIN`, `_URL`, `_HOST` ani wartości krótszych niż 6 znaków.
+- **Katalog `~/.cc-tap/bin/`**: skrypty pomocnicze Petera (np. tunel do Grafany, zapytanie do Loki). Sesja uruchamia je bez pytania; polecenie, które wymienia ten katalog inaczej niż jako uruchamiany program, pyta Petera (reguła `helper-scripts`), a `Edit` ma regułę `deny`.
+
+Ograniczenie: guard czyta tekst polecenia, nie śledzi powłoki. Sesja, która najpierw przejdzie do katalogu, a potem odczyta plik ścieżką względną, albo wypisze zmienną w osobnym skrypcie, ominie reguły; wtedy działa już tylko maskowanie po stronie cc-tap, a w transkrypcie na Macu wartość zostaje. Limit notatek podniesiony do 8192 bajtów.
 
 ## Sprawdzenia przez mostek
 

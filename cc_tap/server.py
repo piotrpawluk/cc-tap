@@ -1473,9 +1473,11 @@ def _tick(since: str) -> str:
         store = {}
     snaps = store.get("snaps") if isinstance(store.get("snaps"), dict) else {}
     last = store.get("last", "")
-    if since and since not in snaps:
+    own = bool(since)  # a caller with its own cursor never moves the shared one
+    fresh = since == "now"
+    if since and not fresh and since not in snaps:
         raise ToolError("not_found", f"Cursor {since} is not kept any more.", "Call tick without since.")
-    before = snaps.get(since or last)
+    before = None if fresh else snaps.get(since or last)
     baseline = before is None
     times = store.get("times") if isinstance(store.get("times"), dict) else {}
     since_at = float(times.get(since or last) or 0)
@@ -1520,12 +1522,13 @@ def _tick(since: str) -> str:
     number = int(store.get("n") or 0) + 1
     cursor = f"t{number}"
     snaps[cursor] = snap
-    for old in list(snaps)[:-TICK_KEPT]:
+    kept_last = last if own and last in snaps else cursor
+    for old in [name for name in list(snaps)[:-TICK_KEPT] if name != kept_last]:
         del snaps[old]
     path.parent.mkdir(parents=True, exist_ok=True)
     times = {name: at for name, at in times.items() if name in snaps}
     times[cursor] = time.time()
-    path.write_text(json.dumps({"n": number, "last": cursor, "snaps": snaps, "times": times}))
+    path.write_text(json.dumps({"n": number, "last": kept_last, "snaps": snaps, "times": times}))
 
     def group(index: int, value) -> list[str]:
         return sorted(sid for sid, state in snap.items() if state[index] == value)
@@ -1547,7 +1550,8 @@ async def tick(since: str = "") -> str:
     """What changed in the open sessions since the last tick; call it on every wake-up.
 
     Args:
-        since: An earlier cursor, to read again from there.
+        since: An earlier cursor, to read from there; 'now' starts a cursor of your own.
+            With since, the shared cursor of plain tick() stays where it is.
     """
     return await asyncio.to_thread(_errors(_tick), since)
 
@@ -1899,7 +1903,9 @@ latest turn of each session; closed: true if the session was closed meanwhile), 
 errors, and running / cold only when those sets changed; only the cursor when nothing
 changed. cold = idle longer than the cache lifetime (1 h): the next message to that session
 re-reads its whole context at full price, so close it or hand its work to a new session
-unless the context is still needed. `since` takes one of the last 20 cursors.
+unless the context is still needed. `since` takes one of the last 20 cursors. If another
+conversation of Peter's is the main orchestrator, do not take its turns: start with
+tick(since="now") and pass your own cursor from then on.
 
 Waiting for Peter: a session in waiting_permission or waiting_question stays there until
 Peter answers in Claude Code. interrupt_session does not clear it and cc-tap cannot answer
@@ -1927,7 +1933,12 @@ can be called by name: /cc-tap-worker:<name> <arguments>. Available: {macros}.
 Built-in commands (/compact, /clear, /model, /effort) do not run when sent this way.
 
 Standing rules (merge, production, scratch files) are in every worker's instructions
-already; do not repeat them in messages. Write to sessions in English; write to Peter in
+already; do not repeat them in messages. So are the environment notes: where QA, logs,
+credentials and Jira are reached. When a report carries stale=, or Peter gives a new fact
+about the environment, record it with note_env(section, text) so the next session knows;
+running sessions keep what they started with. Notes say where a secret is kept, never its
+value. A report with jira=<file> means the session could not post to Jira: post the
+comment from that file yourself. Write to sessions in English; write to Peter in
 his language.
 
 Limits that hold whatever you send: production deploys and merges are Peter's; cc-tap has
@@ -1955,6 +1966,39 @@ def hidden_tools(config: dict) -> list[str]:
     if not config.get("debug_tools"):
         hidden += DEBUG_TOOLS
     return hidden
+
+
+def _note_env(section: str, text: str) -> str:
+    config = control.load_config()
+    try:
+        outcome = worker.set_note(config, section, text)
+    except ValueError as e:
+        model.audit("note_env", "", f"{section} {control.digest(text)}", f"refused: {e}")
+        raise ToolError(
+            "invalid_argument", f"Not saved: {e}.", "Shorten it, or name where the secret is kept instead."
+        ) from e
+    model.audit("note_env", "", f"{section} {control.digest(text)}", outcome)
+    notes, _ = worker.read_notes(config)
+    return _dumps(
+        {
+            "section": section,
+            "result": outcome,
+            "bytes": len(notes.encode()),
+            "limit": worker.notes_limit(config),
+        }
+    )
+
+
+@mcp.tool()
+async def note_env(section: str, text: str) -> str:
+    """Set one section of the environment notes that every new worker session is told.
+
+    Args:
+        section: Heading of the section, e.g. 'Logs'. Created if missing.
+        text: The section's new content: facts and where secrets are kept, never their values.
+            Empty removes the section.
+    """
+    return await asyncio.to_thread(_errors(_note_env, "note_env"), section, text)
 
 
 @mcp.tool()
@@ -1991,6 +2035,10 @@ def main():
             print(f"  wrote {name}")
         print(f"standing rules: {worker.rules_path()}")
         print(f"macros: {worker.macros_dir()} ({len(worker._macros())} found)")
+        notes, warnings = worker.read_notes(config)
+        print(f"environment notes: {worker.notes_path(config)} ({len(notes.encode())} bytes loaded)")
+        for warning in warnings:
+            print(f"  WARNING: {warning}")
         return
     COMPACT = bool(config.get("compact_results"))
     remove = getattr(mcp, "remove_tool", None)  # absent in older versions of the MCP library

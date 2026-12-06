@@ -9,6 +9,8 @@ tokens or passwords, not every possible credential written in free text.
 import re
 from typing import Any
 
+from cc_tap import secrets
+
 MASK = "***REDACTED***"
 
 _SECRET_NAME = r"(?:api[_-]?key|key|token|secret|password|passwd|pass|pwd|hasło|haslo|credentials?)"  # noqa: S105
@@ -120,7 +122,8 @@ def _assign(match: re.Match) -> str:
 
 
 def redact_text(text: str) -> str:
-    """Return text with recognisable secrets masked."""
+    """Return text with recognisable secrets masked, and every value kept in a secrets file."""
+    text = secrets.mask(text, MASK)
     for pattern in _TOKEN_PATTERNS:
         text = pattern.sub(MASK, text)
     text = _AUTH_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASK}", text)

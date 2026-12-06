@@ -18,7 +18,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from cc_tap import control, model, turns
+from cc_tap import control, model, secrets, turns
 from cc_tap.redact import redact_text
 from cc_tap.tail import state_path
 
@@ -382,11 +382,18 @@ def decide(command: str, config: dict) -> tuple[str | None, str, str]:
             )
 
     commands = _nested(command, 0)
+    protected = _protected(command, commands)
+    if protected[0] == DENY:
+        return protected[0], protected[2], protected[1]
     if commands is None:
+        if protected[0]:
+            return protected[0], protected[2], protected[1]
         if re.search(r"\bglab\b|gitlab|/api/v4/", text):
             return ASK, "cc-tap: this command line could not be parsed, so it cannot be checked.", "unparsed"
         return None, "", ""
     verdicts = [_verdict(argv, config) for argv in commands]
+    if protected[0]:
+        verdicts.append(protected)
     for wanted in (DENY, ASK):
         for decision, rule, reason in verdicts:
             if decision == wanted:
@@ -398,6 +405,63 @@ def decide(command: str, config: dict) -> tuple[str | None, str, str]:
     # Nothing to deny or ask about, but the line also runs commands the guard has no opinion on:
     # no decision. The matched rules are still returned so the audit log shows the line was read.
     return None, "", rules
+
+
+NO_SECRETS = (
+    "files under the secrets directory may only be used by `source <file>` in the command that "
+    "needs the values. Do not read, copy, search or print them."
+)
+NO_HELPERS = "the helper scripts are Peter's; a session may run them, not touch them."
+NO_PRINTING = "a command that sources a secrets file must not print variables or trace itself."
+_PRINT_ALL_RE = re.compile(
+    r"\b(?:printenv|declare|typeset|compgen)\b|\bexport -p\b"
+    r"|\bset [-+]o? ?(?:[a-z]*x|xtrace|verbose|[a-z]*v)\b"
+    r"|(?:^|[;&|(] ?)(?:env|set)(?: ?$| ?[;&|)>])|\b(?:ba|z|k|da)?sh -[a-z]*[xv]"
+)
+_PRINTERS = {"echo", "printf", "print", "cat", "tee", "logger", "say"}
+
+
+def _uses(name: str, text: str) -> bool:
+    return bool(re.search(rf"\$\{{?[#!]?{re.escape(name)}\b", text))
+
+
+def _marker(path: Path) -> str:
+    """How a directory under the state directory shows in a command, however home is spelled."""
+    return f"{path.parent.name}/{path.name}".lower()
+
+
+def _protected(command: str, commands: list[list[str]] | None) -> tuple[str | None, str, str]:
+    """Verdict on what a line does with the secrets files and the helper scripts."""
+    text = _normalise(command)
+    secret, helper = _marker(secrets.secrets_dir()), _marker(secrets.helpers_dir())
+    if secret in text:
+        sourced = sum(
+            " ".join(argv[1:]).lower().count(secret)
+            for argv in commands or []
+            if argv[0] in ("source", ".") and len(argv) == 2
+        )
+        if sourced < text.count(secret):
+            return DENY, "secrets-file", f"Blocked by cc-tap: {NO_SECRETS}"
+        names = [name.lower() for name in secrets.names()]
+        printed = any(
+            argv[0].rsplit("/", 1)[-1] in _PRINTERS
+            and any(
+                re.search(rf"\$\{{?[#!]?{re.escape(name)}\b", " ".join(argv[1:]).lower()) for name in names
+            )
+            for argv in commands or []
+        )
+        if printed or _PRINT_ALL_RE.search(text):
+            return DENY, "secrets-print", f"Blocked by cc-tap: {NO_PRINTING}"
+    if helper in text:
+        run = sum(1 for argv in commands or [] if helper in argv[0].lower())
+        named = sum(" ".join(argv).lower().count(helper) for argv in commands or [])
+        if commands is None or text.count(helper) > run or named > run:
+            return (
+                ASK,
+                "helper-scripts",
+                "cc-tap: the helper scripts are Peter's; a session may run them, not touch them.",
+            )
+    return None, "", ""
 
 
 def _rule_path(path: Path) -> str:
@@ -426,6 +490,10 @@ def settings(config: dict, guard_command: str) -> dict:
     allow += ["Bash(git tag snapshot/*)", "Bash(git push origin snapshot/*)"]
     scratch = _rule_path(scratch_root())
     allow += [f"Edit({scratch}/**)", f"Read({scratch}/**)"]
+    # Peter's helper scripts run without a prompt; the secrets they and the sessions use stay unread.
+    kept, helpers = _rule_path(secrets.secrets_dir()), secrets.helpers_dir()
+    allow += [f"Bash({helpers}/*)", f"Bash({_rule_path(helpers)}/*)"]
+    deny += [f"Read({kept}/**)", f"Edit({kept}/**)", f"Edit({_rule_path(helpers)}/**)"]
     hook = {"type": "command", "command": guard_command, "timeout": 10}
     return {
         "permissions": {"allow": allow, "deny": deny},
