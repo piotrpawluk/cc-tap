@@ -143,3 +143,19 @@ def test_tick_reports_the_last_turn_of_a_session_closed_meanwhile(monkeypatch):
         ("session_b", True, "Started and closed."),
     ]
     assert "done" not in tick(monkeypatch, [a, b, old])
+
+
+def test_a_caller_with_its_own_cursor_leaves_the_shared_one(monkeypatch):
+    monkeypatch.setattr(server.time, "time", lambda: server.model.epoch("2026-12-04T10:05:00Z"))
+    a = "session_a"
+    tick(monkeypatch, [session(a, "running")])  # the main orchestrator: t1
+    mine = tick(monkeypatch, [session(a, "running")], since="now")
+    assert mine["first"] is True
+    ended = session(a, "idle", at="2026-12-04T10:04:00Z", preview="R: done | Finished.")
+    second = tick(monkeypatch, [ended], since=mine["cursor"])
+    assert second["done"][0]["report"]["state"] == "done"
+    main = tick(monkeypatch, [ended])  # still sees the turn the other caller has read
+    assert main["done"] == second["done"]
+    for _ in range(server.TICK_KEPT + 3):  # the shared cursor outlives the other caller's ticks
+        tick(monkeypatch, [ended], since="now")
+    assert tick(monkeypatch, [ended]) == {"cursor": main["cursor"]}

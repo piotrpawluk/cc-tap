@@ -1473,9 +1473,11 @@ def _tick(since: str) -> str:
         store = {}
     snaps = store.get("snaps") if isinstance(store.get("snaps"), dict) else {}
     last = store.get("last", "")
-    if since and since not in snaps:
+    own = bool(since)  # a caller with its own cursor never moves the shared one
+    fresh = since == "now"
+    if since and not fresh and since not in snaps:
         raise ToolError("not_found", f"Cursor {since} is not kept any more.", "Call tick without since.")
-    before = snaps.get(since or last)
+    before = None if fresh else snaps.get(since or last)
     baseline = before is None
     times = store.get("times") if isinstance(store.get("times"), dict) else {}
     since_at = float(times.get(since or last) or 0)
@@ -1520,12 +1522,13 @@ def _tick(since: str) -> str:
     number = int(store.get("n") or 0) + 1
     cursor = f"t{number}"
     snaps[cursor] = snap
-    for old in list(snaps)[:-TICK_KEPT]:
+    kept_last = last if own and last in snaps else cursor
+    for old in [name for name in list(snaps)[:-TICK_KEPT] if name != kept_last]:
         del snaps[old]
     path.parent.mkdir(parents=True, exist_ok=True)
     times = {name: at for name, at in times.items() if name in snaps}
     times[cursor] = time.time()
-    path.write_text(json.dumps({"n": number, "last": cursor, "snaps": snaps, "times": times}))
+    path.write_text(json.dumps({"n": number, "last": kept_last, "snaps": snaps, "times": times}))
 
     def group(index: int, value) -> list[str]:
         return sorted(sid for sid, state in snap.items() if state[index] == value)
@@ -1547,7 +1550,8 @@ async def tick(since: str = "") -> str:
     """What changed in the open sessions since the last tick; call it on every wake-up.
 
     Args:
-        since: An earlier cursor, to read again from there.
+        since: An earlier cursor, to read from there; 'now' starts a cursor of your own.
+            With since, the shared cursor of plain tick() stays where it is.
     """
     return await asyncio.to_thread(_errors(_tick), since)
 
@@ -1899,7 +1903,9 @@ latest turn of each session; closed: true if the session was closed meanwhile), 
 errors, and running / cold only when those sets changed; only the cursor when nothing
 changed. cold = idle longer than the cache lifetime (1 h): the next message to that session
 re-reads its whole context at full price, so close it or hand its work to a new session
-unless the context is still needed. `since` takes one of the last 20 cursors.
+unless the context is still needed. `since` takes one of the last 20 cursors. If another
+conversation of Peter's is the main orchestrator, do not take its turns: start with
+tick(since="now") and pass your own cursor from then on.
 
 Waiting for Peter: a session in waiting_permission or waiting_question stays there until
 Peter answers in Claude Code. interrupt_session does not clear it and cc-tap cannot answer
