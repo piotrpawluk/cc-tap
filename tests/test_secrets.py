@@ -84,16 +84,32 @@ def test_using_a_secrets_file_is_not_denied(state, command):
     assert decide(command)[0] != "deny"
 
 
-def test_helper_scripts_run_but_are_not_touched(state):
-    assert decide("~/.cc-tap/bin/loki-query qa '{a=\"b\"}' 1h")[0] is None
+def test_helper_scripts_run_and_are_read_but_not_changed(state):
+    for command in [
+        "~/.cc-tap/bin/loki-query qa '{a=\"b\"}' 1h",
+        "ls -la ~/.cc-tap/bin",
+        "cat ~/.cc-tap/bin/loki-query | head -20",
+        "~/.cc-tap/bin/a ~/.cc-tap/bin/b",
+    ]:
+        assert decide(command)[0] is None, command
     for command in [
         "echo x > ~/.cc-tap/bin/loki-query",
         "cp /tmp/x ~/.cc-tap/bin/loki-query",
-        "~/.cc-tap/bin/a ~/.cc-tap/bin/b",
         "chmod +x ~/.cc-tap/bin/x && ~/.cc-tap/bin/x",
+        "sed -i '' s/a/b/ ~/.cc-tap/bin/loki-query",
     ]:
         decision, _, rule = decide(command)
-        assert (decision, rule) == ("ask", "helper-scripts"), command
+        assert (decision, rule) == ("deny", "helper-scripts"), command
+
+
+def test_a_script_written_by_heredoc_may_name_the_secrets_directory(state):
+    body = "// start as: source ~/.cc-tap/secrets/qa-accounts.env && node probe.mjs"
+    script = f"cd /tmp/x && cat > probe.mjs <<'EOF'\n{body}\nEOF"
+    assert decide(script)[0] != "deny"
+    piped = "bash <<'EOF'\ncat ~/.cc-tap/secrets/qa-accounts.env\nEOF"
+    assert decide(piped)[:1] == ("deny",)
+    after = script + "\ncat ~/.cc-tap/secrets/qa-accounts.env"
+    assert decide(after)[:1] == ("deny",)
 
 
 def test_settings_carry_the_rules(state):

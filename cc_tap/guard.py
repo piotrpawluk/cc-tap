@@ -411,12 +411,17 @@ NO_SECRETS = (
     "files under the secrets directory may only be used by `source <file>` in the command that "
     "needs the values. Do not read, copy, search or print them."
 )
-NO_HELPERS = "the helper scripts are Peter's; a session may run them, not touch them."
+NO_HELPERS = "the helper scripts are Peter's; a session may run and read them, not change them."
 NO_PRINTING = "a command that sources a secrets file must not print variables or trace itself."
 _PRINT_ALL_RE = re.compile(
     r"\b(?:printenv|declare|typeset|compgen)\b|\bexport -p\b"
     r"|\bset [-+]o? ?(?:[a-z]*x|xtrace|verbose|[a-z]*v)\b"
     r"|(?:^|[;&|(] ?)(?:env|set)(?: ?$| ?[;&|)>])|\b(?:ba|z|k|da)?sh -[a-z]*[xv]"
+)
+_READERS = {"ls", "cat", "head", "tail", "less", "more", "file", "stat", "wc", "grep", "test", "["}
+# `cat > file <<'EOF' ... EOF`: the body is text written to a file, not commands of this line.
+_FILE_HEREDOC_RE = re.compile(
+    r"(?s)(?<=\bcat)\s*>{1,2}\s*\S+\s*<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2[ \t]*(?=\n|$)"
 )
 _PRINTERS = {"echo", "printf", "print", "cat", "tee", "logger", "say"}
 
@@ -432,6 +437,8 @@ def _marker(path: Path) -> str:
 
 def _protected(command: str, commands: list[list[str]] | None) -> tuple[str | None, str, str]:
     """Verdict on what a line does with the secrets files and the helper scripts."""
+    command = _FILE_HEREDOC_RE.sub(" ", command)
+    commands = _nested(command, 0)
     text = _normalise(command)
     secret, helper = _marker(secrets.secrets_dir()), _marker(secrets.helpers_dir())
     if secret in text:
@@ -453,14 +460,16 @@ def _protected(command: str, commands: list[list[str]] | None) -> tuple[str | No
         if printed or _PRINT_ALL_RE.search(text):
             return DENY, "secrets-print", f"Blocked by cc-tap: {NO_PRINTING}"
     if helper in text:
-        run = sum(1 for argv in commands or [] if helper in argv[0].lower())
         named = sum(" ".join(argv).lower().count(helper) for argv in commands or [])
-        if commands is None or text.count(helper) > run or named > run:
-            return (
-                ASK,
-                "helper-scripts",
-                "cc-tap: the helper scripts are Peter's; a session may run them, not touch them.",
-            )
+        touched = any(
+            helper in " ".join(argv[1:]).lower()
+            and helper not in argv[0].lower()
+            and argv[0].rsplit("/", 1)[-1] not in _READERS
+            for argv in commands or []
+        )
+        # More mentions than the parsed commands hold means a redirection into the directory.
+        if commands is None or touched or text.count(helper) > named:
+            return DENY, "helper-scripts", f"Blocked by cc-tap: {NO_HELPERS}"
     return None, "", ""
 
 

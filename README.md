@@ -134,8 +134,8 @@ Files under `~/.cc-tap/secrets/` hold `NAME=value` lines that sessions may use b
 A session uses one as `source <file> && <command>`. The guard denies any other command that
 names the directory, and any command that sources a file and prints its variables, dumps the
 environment or turns tracing on; `Read` and `Edit` are denied there too. The values are masked
-in everything cc-tap passes on. Scripts under `~/.cc-tap/bin/` run without approval and cannot
-be changed by a session without asking. The guard reads command text, so this is a barrier
+in everything cc-tap passes on. Scripts under `~/.cc-tap/bin/` run without approval; a session
+may read them, and any command that would change them is denied. The guard reads command text, so this is a barrier
 against accidents, not a sandbox.
 
 ### Model and effort
