@@ -6,6 +6,7 @@ every other way of touching these files, and the values are masked wherever cc-t
 text on: both are needed, because a parser cannot follow every way a shell can print.
 """
 
+import json
 import re
 from pathlib import Path
 
@@ -23,6 +24,11 @@ def secrets_dir() -> Path:
 def helpers_dir() -> Path:
     """Scripts Peter has put there for worker sessions to run (a tunnel, a log query)."""
     return state_path("bin")
+
+
+def run_dir() -> Path:
+    """Signed-in state (browser cookies and the like) that helper scripts leave for sessions."""
+    return state_path("run")
 
 
 def _unquote(value: str) -> str:
@@ -59,8 +65,46 @@ def names() -> list[str]:
     return [name for name, _ in pairs()]
 
 
+_state_cache: dict = {"stamp": None, "values": []}
+_MIN_STATE_VALUE = 16  # cookie and storage values shorter than this are flags, not tokens
+
+
+def _values(node, found: set) -> None:
+    if isinstance(node, dict):
+        for key, item in node.items():
+            if key == "value" and isinstance(item, str) and len(item) >= _MIN_STATE_VALUE:
+                found.add(item)
+            else:
+                _values(item, found)
+    elif isinstance(node, list):
+        for item in node:
+            _values(item, found)
+
+
+def state_values() -> list[str]:
+    """Every `value` in the JSON files of the run directory: cookies and stored tokens."""
+    root = run_dir()
+    try:
+        files = sorted(p for p in root.iterdir() if p.suffix == ".json" and p.is_file())
+        stamp = (str(root), tuple((p.name, p.stat().st_mtime_ns) for p in files))
+    except OSError:
+        return []
+    if _state_cache["stamp"] != stamp:
+        found: set = set()
+        for path in files:
+            try:
+                _values(json.loads(path.read_text(errors="ignore")), found)
+            except (OSError, ValueError):
+                continue
+        _state_cache.update(stamp=stamp, values=sorted(found, key=len, reverse=True))
+    return list(_state_cache["values"])
+
+
 def mask(text: str, placeholder: str) -> str:
     """Text with the value of every secret (not of a *_USER / *_URL / *_HOST line) replaced."""
+    for value in state_values():
+        if value in text:
+            text = text.replace(value, placeholder)
     for name, value in sorted(pairs(), key=lambda pair: -len(pair[1])):
         public = name.upper().endswith(("_USER", "_USERNAME", "_URL", "_HOST", "_LOGIN"))
         if not public and len(value) >= _MIN_VALUE and value in text:

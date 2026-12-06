@@ -411,6 +411,14 @@ NO_SECRETS = (
     "files under the secrets directory may only be used by `source <file>` in the command that "
     "needs the values. Do not read, copy, search or print them."
 )
+NO_STATE = (
+    "files under the run directory hold signed-in state. Hand their path to the program that "
+    "uses it; do not read, copy or print them."
+)
+_SHOWERS = {
+    "cat", "head", "tail", "less", "more", "grep", "egrep", "rg", "jq", "cp", "mv", "ln", "scp", "sed",
+    "awk", "cut", "strings", "xxd", "od", "base64", "tee", "open", "pbcopy", "rm", "curl",
+}  # fmt: skip
 NO_HELPERS = "the helper scripts are Peter's; a session may run and read them, not change them."
 NO_PRINTING = "a command that sources a secrets file must not print variables or trace itself."
 _PRINT_ALL_RE = re.compile(
@@ -459,6 +467,17 @@ def _protected(command: str, commands: list[list[str]] | None) -> tuple[str | No
         )
         if printed or _PRINT_ALL_RE.search(text):
             return DENY, "secrets-print", f"Blocked by cc-tap: {NO_PRINTING}"
+    state = _marker(secrets.run_dir())
+    if state in text:
+        named = sum(" ".join(argv).lower().count(state) for argv in commands or [])
+        # A path handed over in a variable (QA_STATE=<path> program) is use, not reading.
+        named += len(re.findall(rf"(?:^|[ ;&|(])[a-z_][a-z0-9_]*=\S*{re.escape(state)}", text))
+        shown = any(
+            state in " ".join(argv[1:]).lower() and argv[0].rsplit("/", 1)[-1] in _SHOWERS
+            for argv in commands or []
+        )
+        if commands is None or shown or text.count(state) > named:
+            return DENY, "run-state", f"Blocked by cc-tap: {NO_STATE}"
     if helper in text:
         named = sum(" ".join(argv).lower().count(helper) for argv in commands or [])
         touched = any(
@@ -503,6 +522,8 @@ def settings(config: dict, guard_command: str) -> dict:
     kept, helpers = _rule_path(secrets.secrets_dir()), secrets.helpers_dir()
     allow += [f"Bash({helpers}/*)", f"Bash({_rule_path(helpers)}/*)"]
     deny += [f"Read({kept}/**)", f"Edit({kept}/**)", f"Edit({_rule_path(helpers)}/**)"]
+    run = _rule_path(secrets.run_dir())
+    deny += [f"Read({run}/**)", f"Edit({run}/**)"]
     hook = {"type": "command", "command": guard_command, "timeout": 10}
     return {
         "permissions": {"allow": allow, "deny": deny},

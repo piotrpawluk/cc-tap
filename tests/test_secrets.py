@@ -1,5 +1,7 @@
 """Secrets files: usable by `source`, unreadable otherwise, masked in everything passed on."""
 
+import json
+
 import pytest
 
 from cc_tap import control, guard, secrets
@@ -117,3 +119,29 @@ def test_settings_carry_the_rules(state):
     assert f"Bash({state}/bin/*)" in permissions["allow"]
     assert any(rule.startswith("Read(") and rule.endswith("secrets/**)") for rule in permissions["deny"])
     assert any(rule.startswith("Edit(") and rule.endswith("bin/**)") for rule in permissions["deny"])
+
+
+def test_signed_in_state_is_used_by_path_only_and_masked(state):
+    (state / "run").mkdir()
+    cookie = "eyJhbGciOiJSUzI1NiJ9.session-cookie-value"
+    (state / "run" / "qa-state.json").write_text(
+        json.dumps({"cookies": [{"name": "KEYCLOAK_IDENTITY", "value": cookie}, {"name": "f", "value": "1"}]})
+    )
+    assert redact_text(f"cookie {cookie} flag 1") == f"cookie {MASK} flag 1"
+    for command in [
+        "cat ~/.cc-tap/run/qa-state.json",
+        "jq .cookies ~/.cc-tap/run/qa-state.json",
+        "cp ~/.cc-tap/run/qa-state.json /tmp/x",
+        "node -e 1 < ~/.cc-tap/run/qa-state.json",
+    ]:
+        decision, _, rule = decide(command)
+        assert (decision, rule) == ("deny", "run-state"), command
+    for command in [
+        "QA_STATE=~/.cc-tap/run/qa-state.json node check.mjs",
+        "node check.mjs --state ~/.cc-tap/run/qa-state.json",
+        "test -f ~/.cc-tap/run/qa-state.json && echo present",
+        "ls -l ~/.cc-tap/run",
+    ]:
+        assert decide(command)[0] != "deny", command
+    denied = guard.settings(dict(control.DEFAULT_CONFIG), "cc_tap_guard")["permissions"]["deny"]
+    assert any(rule.startswith("Read(") and rule.endswith("run/**)") for rule in denied)

@@ -135,7 +135,9 @@ A session uses one as `source <file> && <command>`. The guard denies any other c
 names the directory, and any command that sources a file and prints its variables, dumps the
 environment or turns tracing on; `Read` and `Edit` are denied there too. The values are masked
 in everything cc-tap passes on. Scripts under `~/.cc-tap/bin/` run without approval; a session
-may read them, and any command that would change them is denied. The guard reads command text, so this is a barrier
+may read them, and any command that would change them is denied. Files under `~/.cc-tap/run/` are signed-in state left by helper scripts
+(browser cookies): a session hands their path to a program, commands that show or copy them
+are denied, and their values are masked too. The guard reads command text, so this is a barrier
 against accidents, not a sandbox.
 
 ### Model and effort

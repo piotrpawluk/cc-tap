@@ -62,8 +62,9 @@ same things out again. They name where credentials are kept, never their values:
 value where the notes point, use it, and never print or repeat it. A file under
 {secrets} is used only as `source <file>` at the start of the command that needs its
 variables; reading or printing it is blocked. Scripts under {helpers} run without
-approval; do not change them. If a fact here turns out to be wrong, say so in the report
-line with stale=.
+approval; do not change them. Files under {run} are signed-in state left by those
+scripts: give their path to the program that uses it, never read or print them. If a
+fact here turns out to be wrong, say so in the report line with stale=.
 """
 
 NOTES_TEMPLATE = """## QA
@@ -249,7 +250,9 @@ def _files(config: dict) -> dict[str, str]:
     )
     notes, _ = read_notes(config)
     if notes:
-        intro = NOTES_INTRO.format(secrets=secrets.secrets_dir(), helpers=secrets.helpers_dir())
+        intro = NOTES_INTRO.format(
+            secrets=secrets.secrets_dir(), helpers=secrets.helpers_dir(), run=secrets.run_dir()
+        )
         style = f"{style.rstrip()}\n\n{intro}\n{notes}\n"
     files = {
         "settings.json": json.dumps(settings(config, guard_command()), indent=2) + "\n",
