@@ -355,10 +355,14 @@ def conversation(
             except ValueError:
                 continue
             role = event.get("type") if isinstance(event, dict) else None
-            if role not in ("user", "assistant") or role not in roles or event.get("isSidechain"):
+            if role not in ("user", "assistant") or event.get("isSidechain"):
                 continue
             text = _text((event.get("message") or {}).get("content"))
-            if text.strip():
+            if role == "user" and text.strip().startswith("[Request interrupted"):
+                role, text = "interrupted", "the turn was interrupted (by the user or by interrupt_session)"
+            elif role == "assistant" and text.strip() == "No response requested.":
+                continue  # what Claude Code writes after an interrupt; it is not a reply
+            if role in roles and text.strip():
                 entries.append(
                     {
                         "event_id": event.get("uuid"),

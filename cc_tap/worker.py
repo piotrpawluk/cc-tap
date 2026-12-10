@@ -49,8 +49,9 @@ what is left), blocked (you cannot go on without the orchestrator), need_peter (
 or an action of Peter's is needed), failed (the attempt did not work).
 The sentence is required. Keys are optional and stand before it; use only those that apply:
 mr (full URL), branch, pipeline, qa, stg, file (path of a longer result), next (what should
-happen next), stale (a fact from the environment notes that turned out wrong, and what is
-true instead), jira (path of a file with a ready Jira comment you could not post yourself).
+happen next), stale (only for a fact written in the environment notes that you found to be
+wrong, with what is true instead; never for anything else), jira (path of a file with a
+ready Jira comment you could not post yourself).
 Example:
 R: need_peter | mr=https://gitlab.example.com/g/p/-/merge_requests/12 | next=merge | Tests pass.
 """

@@ -602,8 +602,11 @@ def _session_objects(origin: str, updated_after: str) -> tuple[list[dict], int]:
         _keep_derived_jira_key(session, stored)
         sessions.append(session)
     config = control.load_config()
+    remote = headless.remote_account(config)
     for session in sessions:
         _mark_cold(session, config)
+        if remote:
+            session["account"] = remote
     sessions += _local_objects()  # sessions run with `claude -p` live on this machine only
     sessions = [s for s in sessions if model.epoch(s["last_activity_at"] or "") >= cutoff]
     sessions.sort(key=lambda s: s["last_activity_at"] or "", reverse=True)
@@ -710,6 +713,8 @@ def board(cwd_prefix: str = "", updated_after: str = "", include_archived: bool 
             row["mr_url"] = s["meta"]["mr_url"]
         if s["permission_mode"] in model.BYPASS_MODES:
             row["bypass"] = True  # this session runs without permission prompts
+        if s.get("account"):
+            row["account"] = s["account"]
         rows.append(row)
     rows.sort(key=lambda r: (r["jira_key"] is None, r["jira_key"] or ""))
     out: dict = {"rows": rows}
@@ -725,6 +730,7 @@ def board(cwd_prefix: str = "", updated_after: str = "", include_archived: bool 
             "pending": lambda r: r.get("pending"),
             "mr": lambda r: r.get("mr_url"),
             "bypass": lambda r: r.get("bypass"),
+            "account": lambda r: r.get("account"),
         }
         out["board"] = wire.table(_shape(redact(out.pop("rows"))), columns, list(columns))
     return _dumps(out)
@@ -896,7 +902,7 @@ def read_session(
         entries, cut = headless.conversation(_local_record(session_id), last_n, wanted, max_chars)
         if format == "text":
             return SEPARATOR.join(f"[{e['role'].upper()} {e['ts']}] {e['text']}" for e in entries)
-        return _dumps({"entries": entries, **({"truncated": True} if cut else {})})
+        return _dumps({"events": entries, "truncated": cut})
     before = before.strip()
     since_event_id = since_event_id.strip()
     if format == "text":
@@ -1599,6 +1605,10 @@ def _local_id(full_id: str) -> str:
     return Path(transcript).stem if transcript else ""
 
 
+def _account_of(session: dict) -> dict:
+    return {"account": session["account"]} if session.get("account") else {}
+
+
 def _tick(since: str) -> str:
     sessions, _ = _session_objects("local", "")
     path = state_path("tick.json")
@@ -1634,14 +1644,14 @@ def _tick(since: str) -> str:
             if marker and (was is None or was[1] != marker):
                 reply = turn.get("text") or s["last_message_preview"] or ""
                 report = control.parse_report(reply, loose=True)
-                entry = {"sid": sid, "jira": s["meta"]["jira_key"], "closed": True}
+                entry = {"sid": sid, "jira": s["meta"]["jira_key"], "closed": True, **_account_of(s)}
                 done.append({**entry, "report": report} if report else {**entry, "preview": reply[-300:]})
             continue
         snap[sid] = [status, marker, cold]
         changed = was is None or was[:2] != [status, marker]
         if not (changed or (baseline and status != "idle")):
             continue
-        entry: dict = {"sid": sid, "jira": s["meta"]["jira_key"]}
+        entry: dict = {"sid": sid, "jira": s["meta"]["jira_key"], **_account_of(s)}
         if status == "idle" and not baseline:
             reply = turn.get("text") or s["last_message_preview"] or ""
             report = control.parse_report(reply, loose=True)
@@ -1823,6 +1833,8 @@ def _start_session(
             "Scratch directory:",
             1,
         )
+        # A session asked about "this directory" must not take the scratch path for it.
+        prompt = f"Working directory: {path}\n{prompt}"
         worker.ensure(config)
         worker_flags = worker.start_flags(config, model_name, effort)
     if here:
@@ -2099,7 +2111,7 @@ error, offline (no process: Peter must resume it), archived (closed).
 
 Tables: board (key `board`) has one row per open session: jira, stage (what set_meta
 stored), status, title (cut at 40 characters, marked with …), id, and when they apply
-pending (what the session waits for), mr, bypass (runs without permission prompts).
+pending (what the session waits for), mr, bypass (runs without permission prompts), account.
 list_sessions has the same plus repo, branch and last (time of the last activity); its
 `fields` argument picks columns, e.g. ["id","status","mr","model","effort","preview"].
 get_session gives everything about one session: model, meta.model and meta.effort (what it

@@ -113,8 +113,8 @@ def test_the_next_message_resumes_the_same_conversation(home):
     assert out["status"] == "idle" and "turn 2" in out["response"]
     assert out["permission_denied"] == ["Bash"]  # nobody could be asked, so the call was refused
     read = tool("read_session", {"sid": sid, "last_n": 10})
-    assert [e["role"] for e in read["entries"]] == ["user", "assistant", "user", "assistant"]
-    assert "second task" in read["entries"][2]["text"]
+    assert [e["role"] for e in read["events"]] == ["user", "assistant", "user", "assistant"]
+    assert "second task" in read["events"][2]["text"]
     seen = tool("get_session", {"sid": sid})
     assert seen["turns"] == 2 and seen["local"]["transcript"].endswith(f"{headless.key(sid)}.jsonl")
 
@@ -153,6 +153,9 @@ def test_tick_and_board_show_these_sessions_beside_the_others(home):
     tool("send_message", {"sid": sid, "text": "FAKE_LIMIT", "wait": True, "timeout_s": 20})
     errors = tool("tick", {"since": ""})["errors"]
     assert errors[0]["sid"] == sid and errors[0]["limit"] is True
+    assert errors[0]["account"] == "work"
+    board = tool("board", {})["rows"]
+    assert board[0]["sid"] == sid and board[0]["account"] == "work"
     rows = tool("list_sessions", {})["sessions"]
     assert rows[0]["sid"] == sid and rows[0]["account"] == "work"
 
