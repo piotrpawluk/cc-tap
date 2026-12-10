@@ -51,6 +51,11 @@ DEFAULT_CONFIG = {
     "cache_ttl_s": 3600,
     # A message to an idle session past that lifetime gets a note when its context is larger.
     "cold_ctx_warn_k": 60,
+    # Claude accounts sessions may run under: {name: {"config_dir": "~/.claude-work", "mode": "local"}}.
+    # mode "remote" (the default configuration directory, Remote Control) or "local" (turn by
+    # turn with `claude -p`, for an account whose organisation has Remote Control switched off).
+    "accounts": {},
+    "default_account": "",
     # Base URL of the Jira site the cc_tap_jira command talks to, e.g. https://example.atlassian.net.
     "jira_base_url": "",
     # Facts about the environment every worker session is told at its start ('' = notes/env.md

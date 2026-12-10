@@ -1298,7 +1298,7 @@ def test_handoff_closes_the_old_session_and_starts_one_with_the_note(fake, monke
         calls.append(("close", sid))
         return {"sid": sid, "status": "archived", "dropped_messages": []}
 
-    def start(cwd, prompt, title, jira_key, branch, mode, model_name="", effort=""):
+    def start(cwd, prompt, title, jira_key, branch, mode, model_name="", effort="", account=""):
         calls.append(("start", cwd, prompt, model_name, effort))
         return json.dumps({"sid": "session_new", "status": "running"})
 

@@ -140,6 +140,26 @@ may read them, and any command that would change them is denied. Files under `~/
 are denied, and their values are masked too. The guard reads command text, so this is a barrier
 against accidents, not a sandbox.
 
+### Accounts and sessions without Remote Control
+
+cc-tap reads sessions through Remote Control. For a Claude account whose organisation has
+Remote Control switched off, sessions can run turn by turn with `claude -p` instead:
+
+```json
+"accounts": {
+  "work":    {"config_dir": "~/.claude-work", "mode": "local"},
+  "private": {"mode": "remote"}
+},
+"default_account": "work"
+```
+
+`start_session(account=...)` picks the account. A `local` session is one `claude -p` process per
+message (`--session-id` for the first, `--resume` after), run with the account's
+`CLAUDE_CONFIG_DIR` and the same settings, style and macros; its ID is `local_<uuid>` and every
+tool takes it. It cannot ask for approval (a call that needs one is refused and reported in
+`permission_denied`), takes one message at a time, and shows a usage limit as `limit: true`.
+`handoff_session(account=...)` moves the work to a session of another account.
+
 ### Model and effort
 
 `start_session` takes `model` (`haiku`, `sonnet`, `opus`, `fable`) and `effort` (`low`, `medium`,
@@ -200,6 +220,7 @@ Optional `~/.cc-tap/config.json`; every key has a default.
 | `subagent_model` | `haiku` | Model for the workers' subagents |
 | `cache_ttl_s` | `3600` | After this idle time a session is `cold` |
 | `cold_ctx_warn_k` | `60` | Context size above which a message to a cold session gets a cost note |
+| `accounts`, `default_account` | none | Claude accounts sessions may run under, each with `config_dir` and `mode` (`remote` or `local`) |
 | `jira_base_url` | empty | Jira site for `cc_tap_jira`; empty leaves the command off |
 | `env_notes_file`, `env_notes_max_bytes` | `~/.cc-tap/notes/env.md`, `8192` | The environment notes and their size limit |
 | `worker_memory_excludes` | `[]` | Memory files worker sessions do not load |

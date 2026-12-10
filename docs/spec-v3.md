@@ -268,6 +268,37 @@ Notatki mówią, gdzie leży sekret; ten rozdział określa, jak sesja może go 
 
 Ograniczenie: guard czyta tekst polecenia, nie śledzi powłoki. Sesja, która najpierw przejdzie do katalogu, a potem odczyta plik ścieżką względną, albo wypisze zmienną w osobnym skrypcie, ominie reguły; wtedy działa już tylko maskowanie po stronie cc-tap, a w transkrypcie na Macu wartość zostaje. Limit notatek podniesiony do 8192 bajtów.
 
+### B8. Konta i sesje bez Remote Control
+
+Peter ma dwa konta Claude: firmowe (DrFirst, Team/Enterprise) i prywatne. Organizacja firmowa ma Remote Control wyłączone polityką, a cc-tap widzi sesje tylko przez Remote Control. Dlatego konto dostaje w konfiguracji sposób prowadzenia sesji:
+
+```json
+"accounts": {
+  "work":    {"config_dir": "~/.claude-work", "mode": "local"},
+  "private": {"mode": "remote"}
+},
+"default_account": "work"
+```
+
+- `mode: "remote"`: jak dotąd, sesja w tle z Remote Control, czytana przez API. Tylko dla domyślnego katalogu konfiguracji.
+- `mode: "local"`: sesja prowadzona tura po turze przez `claude -p`. Pierwsza wiadomość startuje rozmowę z identyfikatorem nadanym przez cc-tap (`--session-id`), każda następna ją wznawia (`--resume`). Proces dostaje `CLAUDE_CONFIG_DIR` konta, te same ustawienia, styl, makra, model i wysiłek co sesje Remote Control. Między turami nie działa żaden proces.
+- `start_session(account=...)` wybiera konto; bez parametru obowiązuje `default_account`. Bez klucza `accounts` wszystko działa jak przed tą zmianą.
+- Identyfikator sesji lokalnej ma postać `local_<uuid>`; uchwyty (`s7`), klucze Jiry, `tick`, `board`, `get_session`, `read_session`, `send_message`, `wait_any`, `interrupt_session`, `close_session`, `set_meta` i `handoff_session` działają na obu rodzajach. Tablica ma kolumnę `account`.
+- Stan sesji lokalnej to rekord w `~/.cc-tap/headless/`, wynik JSON każdego procesu i transkrypt rozmowy w katalogu konta. Raport `R:` i znacznik tury pochodzą z haka `Stop`, tak jak dla sesji Remote Control.
+
+Różnice w zachowaniu sesji lokalnych:
+
+- **Brak pytań o zgodę.** Nikt nie jest podłączony, więc wywołanie wymagające zgody jest odrzucane, a tura trwa dalej; wynik tury podaje je w `permission_denied`. Stan „czeka na Petera" nie występuje. O tym, co sesja może, decydują tryb uprawnień, reguły `allow` i guard.
+- **Jedna wiadomość naraz.** Wiadomość wysłana w trakcie tury daje błąd `busy`; dwa równoległe wznowienia zepsułyby transkrypt.
+- **`wait_any`** przyjmuje w jednym wywołaniu sesje jednego rodzaju; `tick` pokazuje wszystkie.
+- **Przerwanie** to sygnał `SIGINT` do grupy procesu; rozmowę można potem wznowić kolejną wiadomością.
+- **Limit użycia** kończy turę błędem. cc-tap rozpoznaje go po treści błędu i oznacza wynik oraz wpis w `tick` polem `limit: true`. Dokumentacja nie opisuje tekstu ani kodu wyjścia w tym trybie, więc rozpoznawanie jest do potwierdzenia przy pierwszym prawdziwym limicie.
+- **Rozmiar kontekstu (`ctx`)** nie jest dla tych sesji podawany.
+
+Zmiana konta: `handoff_session(sid, prompt, account=...)` zamyka sesję i startuje nową na wskazanym koncie; bez parametru konto zostaje to samo. Orkiestrator zmienia konto tylko na polecenie Petera (decyzja z 10 grudnia: konto prywatne jest dopuszczone do pracy nad kodem DrFirst, a przełączenie nie dzieje się samo). Sesja zatrzymana na limicie nie napisze notatki przekazania, więc w tym przypadku `note=false`, a kontekst idzie w prompcie.
+
+Sprawdzone na Macu 10 grudnia: `claude -p` na koncie firmowym startuje i wznawia rozmowę, ładuje ustawienia sesji roboczej i uruchamia makro `/cc-tap-worker:status`. `claude remote-control` na tym koncie kończy się komunikatem o wyłączeniu przez politykę organizacji.
+
 ## Sprawdzenia przez mostek
 
 Wykonane 4 grudnia na Claude Code 2.1.336.

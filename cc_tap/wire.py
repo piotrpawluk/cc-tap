@@ -41,6 +41,7 @@ SESSION_COLUMNS = {
     "cold": lambda s: s.get("cold"),
     "model": lambda s: (s.get("meta") or {}).get("model"),
     "effort": lambda s: (s.get("meta") or {}).get("effort"),
+    "account": lambda s: s.get("account"),
 }
 DEFAULT_SESSION_COLUMNS = (
     "id",
@@ -54,6 +55,7 @@ DEFAULT_SESSION_COLUMNS = (
     "pending",
     "ctx",
     "cold",
+    "account",
 )
 
 

@@ -18,7 +18,7 @@ from pathlib import Path
 import requests as req_lib
 from mcp.server.fastmcp import FastMCP
 
-from cc_tap import control, model, turns, wire, worker
+from cc_tap import control, headless, model, turns, wire, worker
 from cc_tap.auth import load_oauth_token, load_org_uuid
 from cc_tap.client import CCRClient, extract_text
 from cc_tap.guard import scratch_root
@@ -443,7 +443,7 @@ def _sid_for_jira_key(key: str) -> str:
 
 
 def _session_prefixed(sid: str) -> str:
-    return sid if sid.startswith("session_") else f"session_{sid}"
+    return sid if sid.startswith(("session_", headless.PREFIX)) else f"session_{sid}"
 
 
 def _slim(session: dict) -> dict:
@@ -546,6 +546,29 @@ def _errors(fn, audit_as: str = ""):
     return wrapper
 
 
+def _local_record(sid: str) -> dict:
+    """The record of a session run with `claude -p`, brought up to date; raises if unknown."""
+    record = headless.load(sid)
+    if record is None:
+        raise ToolError("not_found", "No such session.", "Check the sid with list_sessions.")
+    return headless.refresh(record)
+
+
+def _local_object(record: dict) -> dict:
+    out = headless.session_object(record, model.MetaStore().get(record["sid"]), git_info(record["cwd"]))
+    return _mark_cold(out, control.load_config())
+
+
+def _local_objects() -> list[dict]:
+    return [_local_object(headless.refresh(record)) for record in headless.records()]
+
+
+def _local_turn(tool: str, record: dict, detail: str = "") -> dict:
+    result = headless.turn_result(record)
+    _audit_turn(tool, record["sid"], result)
+    return _present_turn(record["sid"], result, detail)
+
+
 def _raw_sessions() -> list[dict]:
     return _with_retry(lambda c: c.list_sessions_raw()).get("data", [])
 
@@ -578,10 +601,11 @@ def _session_objects(origin: str, updated_after: str) -> tuple[list[dict], int]:
         session = model.build(r, local.get(r["id"]), stored)
         _keep_derived_jira_key(session, stored)
         sessions.append(session)
-    sessions = [s for s in sessions if model.epoch(s["last_activity_at"] or "") >= cutoff]
     config = control.load_config()
     for session in sessions:
         _mark_cold(session, config)
+    sessions += _local_objects()  # sessions run with `claude -p` live on this machine only
+    sessions = [s for s in sessions if model.epoch(s["last_activity_at"] or "") >= cutoff]
     sessions.sort(key=lambda s: s["last_activity_at"] or "", reverse=True)
     return sessions, unlinked
 
@@ -716,6 +740,22 @@ def get_session(sid: str, fields: list[str] | None = None) -> str:
         fields: Keep only these top-level fields.
     """
     sid = _resolve_sid(sid, "")
+    if headless.is_local(sid):
+        record = _local_record(sid)
+        out = _local_object(record)
+        last = record.get("last") or {}
+        out["local"] = {
+            "local_session_id": record["key"],
+            "transcript": str(headless.transcript(record) or ""),
+        }
+        out["turns"] = record.get("turn")
+        report = control.parse_report(turns.read(record["key"]).get("text") or last.get("text") or "")
+        if report and COMPACT:
+            out["report"] = report
+            out.pop("last_message_preview")
+        if fields:
+            out = {k: v for k, v in out.items() if k in fields or k == "sid"}
+        return _dumps(out, full=True)
     raw = _with_retry(lambda c: c.get_session(sid))
     local = None
     if model.origin(raw) == "local":
@@ -773,7 +813,11 @@ def set_meta(sid: str, jira_key: str = "", stage: str = "", mr_url: str = "") ->
     sid = _resolve_sid(sid, "")
     if stage and stage != "-" and stage not in model.STAGES:
         raise ValueError(f"unknown stage {stage!r}; allowed: {list(model.STAGES)}")
-    raw = _with_retry(lambda c: c.get_session(sid))
+    raw = (
+        {"id": _local_record(sid)["sid"]}
+        if headless.is_local(sid)
+        else _with_retry(lambda c: c.get_session(sid))
+    )
     store = model.MetaStore()
     meta = store.get(raw["id"])
     changes = {k: v for k, v in (("jira_key", jira_key), ("stage", stage), ("mr_url", mr_url)) if v}
@@ -789,6 +833,8 @@ def set_meta(sid: str, jira_key: str = "", stage: str = "", mr_url: str = "") ->
         meta.pop("jira_key_source", None)
     store.set(raw["id"], meta)
     model.audit("set_meta", raw["id"], json.dumps(changes, ensure_ascii=False), "ok")
+    if headless.is_local(raw["id"]):
+        return _dumps(_local_object(_local_record(raw["id"])))
     local = model.origin(raw) == "local" and LinkStore().get(raw["id"])
     info = {**read_local_info(Path(local)), "transcript": local} if local and Path(local).is_file() else None
     return _dumps(model.build(raw, info, meta))
@@ -845,6 +891,12 @@ def read_session(
         format: 'json' (default) or 'text'.
     """
     session_id = _resolve_sid(sid, session_id)
+    if headless.is_local(session_id):
+        wanted = tuple(roles) if roles else DEFAULT_ROLES
+        entries, cut = headless.conversation(_local_record(session_id), last_n, wanted, max_chars)
+        if format == "text":
+            return SEPARATOR.join(f"[{e['role'].upper()} {e['ts']}] {e['text']}" for e in entries)
+        return _dumps({"entries": entries, **({"truncated": True} if cut else {})})
     before = before.strip()
     since_event_id = since_event_id.strip()
     if format == "text":
@@ -1135,6 +1187,33 @@ def _present_turn(full_id: str, result: dict, detail: str = "") -> dict:
     return result
 
 
+def _send_local(sid: str, text: str, wait: bool, timeout_s: int, detail: str) -> str:
+    """One more turn of a session run with `claude -p`: a new process that resumes it."""
+    record = _local_record(sid)
+    state = headless.status(record)
+    if state == "archived":
+        raise ToolError("closed", "The session is closed.", "Start a new one.")
+    if state == "running":
+        raise ToolError(
+            "busy",
+            "The session is in the middle of a turn; one run with `claude -p` takes one message at a time.",
+            "Wait for the turn (tick or wait_any), or call interrupt_session first.",
+        )
+    config = control.load_config()
+    wait_s, capped = _capped(timeout_s, config)
+    try:
+        headless.spawn(config["claude_bin"], record, control.tagged(config, text))
+    except OSError as e:
+        raise ToolError(
+            "bridge_error", f"Could not run {config['claude_bin']}: {e}", "Nothing was sent."
+        ) from e
+    model.audit("send_message", sid, control.digest(text), "sent")
+    if not wait:
+        return _dumps({"status": "sent", "picked_up": True, **capped})
+    headless.wait(record, wait_s)
+    return _dumps({**_local_turn("send_message", record, detail), **capped})
+
+
 def _send_message(
     sid: str, text: str, wait: bool, timeout_s: int, queue: bool, message_id: str, detail: str = ""
 ) -> str:
@@ -1143,6 +1222,8 @@ def _send_message(
         raise ValueError("text is empty")
     if message_id and not _UUID_RE.match(message_id):
         raise ValueError("message_id must be a UUID")
+    if headless.is_local(sid):
+        return _send_local(sid, text, wait, timeout_s, detail)
     raw = _with_retry(lambda c: c.get_session(sid))
     full_id = raw.get("id", sid)
     stored = model.MetaStore().get(full_id)
@@ -1253,6 +1334,9 @@ def _watcher_for(full_id: str, through_permission: bool) -> control.TurnWatcher:
 
 def _wait_session(sid: str, timeout_s: int, through_permission: bool) -> str:
     sid = _resolve_sid(sid, "")
+    if headless.is_local(sid):
+        wait_s, capped = _capped(timeout_s, control.load_config())
+        return _dumps({**_local_turn("wait_session", headless.wait(_local_record(sid), wait_s)), **capped})
     raw = _with_retry(lambda c: c.get_session(sid))
     full_id = raw.get("id", sid)
     wait_s, capped = _capped(timeout_s, control.load_config())
@@ -1293,8 +1377,29 @@ CLOSABLE = ("idle", "offline", "error")
 DROPPED_PREVIEW_CHARS = 100
 
 
+def _close_local(sid: str, reason: str) -> dict:
+    record = _local_record(sid)
+    state = headless.status(record)
+    if state == "archived":
+        return {"sid": sid, "status": "archived", "already_closed": True, "dropped_messages": []}
+    if state == "running":
+        raise ToolError(
+            "busy",
+            "The session is running; only idle or failed sessions can be closed.",
+            "Wait for it, or call interrupt_session first.",
+        )
+    record["closed"] = {"at": model._iso(time.time()), "reason": reason}
+    headless.save(record)
+    store = model.MetaStore()
+    store.set(sid, {**store.get(sid), "closed": {**record["closed"], "dropped": []}})
+    model.audit("close_session", sid, reason, "closed")
+    return {"sid": sid, "status": "archived", "process": "not_running", "dropped_messages": []}
+
+
 def _close_session(sid: str, reason: str) -> dict:
     sid = _resolve_sid(sid, "")
+    if headless.is_local(sid):
+        return _close_local(sid, reason)
     raw = _with_retry(lambda c: c.get_session(sid))
     full_id = raw.get("id", sid)
     store = model.MetaStore()
@@ -1404,16 +1509,44 @@ async def close_sessions(sids: list[str], reason: str = "") -> str:
 def _full_id(sid: str) -> str:
     """The session's ID as the API spells it; raises if there is no such session."""
     resolved = _resolve_sid(sid, "")
+    if headless.is_local(resolved):
+        return _local_record(resolved)["sid"]
     return _with_retry(lambda c: c.get_session(resolved)).get("id", resolved)
+
+
+def _wait_any_local(full_ids: list[str], timeout_s: int, detail: str) -> str:
+    wait_s, capped = _capped(timeout_s, control.load_config())
+    deadline = time.monotonic() + wait_s
+    while True:
+        states = {full_id: _local_record(full_id) for full_id in full_ids}
+        first = next((f for f, record in states.items() if headless.status(record) != "running"), None)
+        if first or time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+    others = {f: {"status": "running"} for f in full_ids if f != first}
+    if first is None:
+        return _dumps({"sid": None, "timed_out": True, "others": others, **capped})
+    return _dumps(
+        {"sid": first, **_local_turn("wait_any", states[first], detail), "others": others, **capped}
+    )
 
 
 def _wait_any(sids: list[str], timeout_s: int, through_permission: bool, detail: str = "") -> str:
     if not sids:
         raise ValueError("sids is empty")
+    full_ids = [_full_id(sid) for sid in sids]
+    here = [full_id for full_id in full_ids if headless.is_local(full_id)]
+    if here and len(here) < len(full_ids):
+        raise ToolError(
+            "invalid_argument",
+            "wait_any cannot watch Remote Control sessions and sessions run with `claude -p` in one call.",
+            "Wait for each kind separately, or use tick.",
+        )
+    if here:
+        return _wait_any_local(here, timeout_s, detail)
     wait_s, capped = _capped(timeout_s, control.load_config())
     watchers: dict[str, control.TurnWatcher] = {}
-    for sid in sids:
-        full_id = _full_id(sid)
+    for full_id in full_ids:
         watchers[full_id] = _watcher_for(full_id, through_permission)
     first, result = control.wait_for_any(_get_client(), watchers, wait_s)
     others = {
@@ -1460,6 +1593,8 @@ def _mark_cold(session: dict, config: dict) -> dict:
 
 def _local_id(full_id: str) -> str:
     """The transcript ID of a linked local session, which is what its hooks know it by."""
+    if headless.is_local(full_id):
+        return headless.key(full_id)
     transcript = LinkStore().get(full_id)
     return Path(transcript).stem if transcript else ""
 
@@ -1515,7 +1650,8 @@ def _tick(since: str) -> str:
             asked = (s["pending"] or {}).get("text") or (turn.get("waiting") or {}).get("text") or ""
             waiting.append({**entry, "kind": status.removeprefix("waiting_"), "text": asked[:200]})
         elif status == "error":
-            errors.append({**entry, "text": (s["last_message_preview"] or "")[:200]})
+            flag = {"limit": True} if s.get("limit") else {}
+            errors.append({**entry, **flag, "text": (s["last_message_preview"] or "")[:200]})
 
     if not baseline and snap == before and not done:
         return _dumps({"cursor": since or last})
@@ -1558,6 +1694,13 @@ async def tick(since: str = "") -> str:
 
 def _interrupt_session(sid: str) -> str:
     sid = _resolve_sid(sid, "")
+    if headless.is_local(sid):
+        record = _local_record(sid)
+        if headless.status(record) != "running":
+            return _dumps({"status": headless.status(record), "was_running": False, "stopped": False})
+        stopped = headless.interrupt(record)
+        model.audit("interrupt_session", sid, "", "stopped" if stopped else "still_running")
+        return _dumps({"status": headless.status(record), "was_running": True, "stopped": stopped})
     raw = _with_retry(lambda c: c.get_session(sid))
     full_id = raw.get("id", sid)
     before = model.status(raw)
@@ -1614,8 +1757,11 @@ def _start_session(
     permission_mode: str,
     model_name: str = "",
     effort: str = "",
+    account: str = "",
 ) -> str:
     config = control.load_config()
+    account, spec = headless.pick_account(config, account)
+    here = spec["mode"] == "local"
     model_name = model_name or config["default_model"]
     effort = effort or config["default_effort"]
     if model_name not in config["models"] or effort not in config["efforts"]:
@@ -1643,12 +1789,13 @@ def _start_session(
         raise ValueError(f"{path} does not exist")
 
     meta = model.MetaStore()
-    raws = _raw_sessions()
+    raws = [] if here else _raw_sessions()
     running = [
         r
         for r in raws
         if meta.get(r["id"]).get("started_by") == control.STARTED_BY and model.status(r) == "running"
     ]
+    running += [r for r in headless.records() if headless.status(headless.refresh(r)) == "running"]
     if len(running) >= config["max_running"]:
         raise ToolError(
             "limit_reached",
@@ -1678,6 +1825,10 @@ def _start_session(
         )
         worker.ensure(config)
         worker_flags = worker.start_flags(config, model_name, effort)
+    if here:
+        return _start_local(
+            config, account, spec, path, prompt, title, jira_key, permission_mode, worker_flags, str(scratch)
+        )
     command = control.start_command(config, prompt, title, permission_mode, worker_flags)
     started_at = time.time()
     try:
@@ -1746,6 +1897,51 @@ def _start_session(
     return _dumps(out)
 
 
+LOCAL_START_CHECK_S = 2.0
+
+
+def _start_local(
+    config: dict,
+    account: str,
+    spec: dict,
+    path: str,
+    prompt: str,
+    title: str,
+    jira_key: str,
+    permission_mode: str,
+    worker_flags: list[str] | None,
+    scratch: str,
+) -> str:
+    """Start a session that runs turn by turn with `claude -p` under the account's login."""
+    settings = os.path.expanduser(str(config.get("session_settings_file") or ""))
+    flags = worker_flags or (["--settings", settings] if settings else [])
+    record = headless.new_record(account, spec, path, title, permission_mode, flags)
+    try:
+        headless.spawn(config["claude_bin"], record, control.tagged(config, prompt))
+    except OSError as e:
+        model.audit("start_session", "", f"{title} in {path}", f"launch_failed: {e}")
+        raise ToolError(
+            "bridge_error", f"Could not run {config['claude_bin']}: {e}", "Is Claude Code installed?"
+        ) from e
+    stored = {"started_by": control.STARTED_BY, "scratch": scratch}
+    if worker_flags:
+        stored.update(model=worker_flags[1], effort=worker_flags[3])
+    if jira_key:
+        stored["jira_key"] = jira_key
+    model.MetaStore().set(record["sid"], stored)
+    summary = f"{title} in {path} account {account} prompt {control.digest(prompt)}"
+    model.audit("start_session", record["sid"], summary, "started")
+    time.sleep(LOCAL_START_CHECK_S)  # a start that fails at once (no login, a bad flag) is reported here
+    out = _local_object(headless.refresh(record))
+    if out["status"] == "error":
+        raise ToolError(
+            "bridge_error",
+            f"The session's first turn failed: {out['last_message_preview']}",
+            f"Check 'claude auth status' for account {account} on the Mac.",
+        )
+    return _dumps(out)
+
+
 def _not_applied(full_id: str, model_name: str, effort: str, permission_mode: str) -> dict:
     """Compare the session's init event with what it was started with; {} if it cannot be read."""
     is_init = lambda e: e.get("type") == "system" and e.get("subtype") == "init"  # noqa: E731
@@ -1757,21 +1953,30 @@ def _not_applied(full_id: str, model_name: str, effort: str, permission_mode: st
     return control.not_applied(init, model_name, effort, permission_mode) if init else {}
 
 
-def _handoff_session(sid: str, prompt: str, model_name: str, effort: str, note: bool) -> str:
+def _handoff_session(
+    sid: str, prompt: str, model_name: str, effort: str, note: bool, account: str = ""
+) -> str:
     if not prompt.strip():
         raise ValueError("prompt is empty")
     full_id = _resolve_sid(sid, "")
-    raw = _with_retry(lambda c: c.get_session(full_id))
-    full_id = raw.get("id", full_id)
-    local = _with_retry(lambda c: local_info(c, full_id, LinkStore(), CursorStore()))
-    stored = model.MetaStore().get(full_id)
-    old = model.build(raw, local, stored)
+    config = control.load_config()
+    if headless.is_local(full_id):
+        old = _local_object(_local_record(full_id))
+        stored = model.MetaStore().get(full_id)
+        account = account or old["account"] or ""
+    else:
+        raw = _with_retry(lambda c: c.get_session(full_id))
+        full_id = raw.get("id", full_id)
+        local = _with_retry(lambda c: local_info(c, full_id, LinkStore(), CursorStore()))
+        stored = model.MetaStore().get(full_id)
+        old = model.build(raw, local, stored)
+        account = account or headless.remote_account(config)
+    headless.pick_account(config, account)  # refuse an unknown account before anything is closed
     cwd = old["worktree"] or old["cwd"]
     if not cwd:
         raise ToolError(
             "not_found", "The directory this session works in is not known.", "Use start_session instead."
         )
-    config = control.load_config()
     note_file = ""
     if note:
         asked = json.loads(
@@ -1800,6 +2005,7 @@ def _handoff_session(sid: str, prompt: str, model_name: str, effort: str, note: 
                 mode,
                 model_name or stored.get("model") or "",
                 effort or stored.get("effort") or "",
+                account,
             )
         )
     except ToolError as e:
@@ -1822,7 +2028,9 @@ def _handoff_session(sid: str, prompt: str, model_name: str, effort: str, note: 
 
 
 @mcp.tool()
-async def handoff_session(sid: str, prompt: str, model: str = "", effort: str = "", note: bool = True) -> str:
+async def handoff_session(
+    sid: str, prompt: str, model: str = "", effort: str = "", note: bool = True, account: str = ""
+) -> str:
     """Close a session and start a fresh one in its directory: clears context, can change model.
 
     Args:
@@ -1831,9 +2039,10 @@ async def handoff_session(sid: str, prompt: str, model: str = "", effort: str = 
         model: Default: the old session's.
         effort: Default: the old session's.
         note: Have the old session write a handoff note for the new one first (default true).
+        account: Default: the old session's. Another account only on Peter's word.
     """
     return await asyncio.to_thread(
-        _errors(_handoff_session, "handoff_session"), sid, prompt, model, effort, note
+        _errors(_handoff_session, "handoff_session"), sid, prompt, model, effort, note, account
     )
 
 
@@ -1847,8 +2056,9 @@ async def start_session(
     permission_mode: str = "default",
     model: str = "",
     effort: str = "",
+    account: str = "",
 ) -> str:
-    """Start a background Claude Code session with Remote Control in an allowed directory.
+    """Start a background Claude Code session in an allowed directory.
 
     Args:
         cwd: Directory to start in; must be at or below an allowed directory.
@@ -1859,6 +2069,7 @@ async def start_session(
         permission_mode: 'default', 'acceptEdits', 'plan', or 'auto' if enabled in the configuration.
         model: haiku, sonnet, opus (default) or fable. Cannot be changed after the start.
         effort: low, medium (default), high or xhigh. Cannot be changed after the start.
+        account: A configured account (see guide); default: the configured default.
     """
     return await asyncio.to_thread(
         _errors(_start_session, "start_session"),
@@ -1870,6 +2081,7 @@ async def start_session(
         permission_mode,
         model,
         effort,
+        account,
     )
 
 
@@ -1928,7 +2140,7 @@ reads, status checks and QA deploys; sonnet/medium for review fixes and small ch
 a finished spec; opus/medium (default) for implementation; fable/high for specs, analysis
 and hard defects. Efforts: low, medium, high, xhigh.
 
-Macros: a message starting with '/' is sent without the sender tag, so a worker's skill
+{accounts}Macros: a message starting with '/' is sent without the sender tag, so a worker's skill
 can be called by name: /cc-tap-worker:<name> <arguments>. Available: {macros}.
 Built-in commands (/compact, /clear, /model, /effort) do not run when sent this way.
 
@@ -2001,13 +2213,33 @@ async def note_env(section: str, text: str) -> str:
     return await asyncio.to_thread(_errors(_note_env, "note_env"), section, text)
 
 
+ACCOUNTS_GUIDE = """Accounts: {listed}; default {default}. start_session(account=...) picks one.
+A session of a `claude -p` account (sid local_...) runs one process per message and nothing in
+between. It differs in three ways. It can never wait for Peter: a tool call that needs approval
+is refused and the turn goes on (`permission_denied` in the result), so it reports need_peter
+instead. It takes one message at a time: sending during a turn gives `busy`. wait_any takes
+either these sessions or Remote Control ones, not both in one call; tick shows all.
+When a usage limit ends a turn, the result and tick carry `limit: true`. Tell Peter. Only on
+his word, move the work with handoff_session(sid, prompt, account=<other>, note=false) (a
+session at its limit cannot write a note, so put the context in the prompt). Never change
+the account on your own.
+
+"""
+
+
 @mcp.tool()
 def guide() -> str:
     """How to use these tools; read once per conversation."""
     config = control.load_config()
     macros = ", ".join(sorted(worker.macro_names())) or "none installed"
     dirs = ", ".join(str(d) for d in config.get("allowed_dirs", []))
-    return GUIDE.replace("{dirs}", dirs).replace("{macros}", macros)
+    known = headless.accounts(config)
+    accounts = ""
+    if known:
+        kinds = {"local": "claude -p", "remote": "Remote Control"}
+        listed = ", ".join(f"{name} ({kinds[spec['mode']]})" for name, spec in known.items())
+        accounts = ACCOUNTS_GUIDE.format(listed=listed, default=config.get("default_account") or "none")
+    return GUIDE.replace("{dirs}", dirs).replace("{macros}", macros).replace("{accounts}", accounts)
 
 
 def main():

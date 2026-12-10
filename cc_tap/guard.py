@@ -18,7 +18,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from cc_tap import control, model, secrets, turns
+from cc_tap import control, headless, model, secrets, turns
 from cc_tap.redact import redact_text
 from cc_tap.tail import state_path
 
@@ -539,6 +539,9 @@ def _api_session(local_id: str) -> str:
     """The cc-tap session ID linked to a local Claude Code session, or '' if not linked yet."""
     if not local_id:
         return ""
+    here = headless.sid_for(local_id)
+    if here:
+        return here
     try:
         links = json.loads(state_path("links.json").read_text())
     except (OSError, ValueError):
